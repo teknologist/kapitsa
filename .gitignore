@@ -10,3 +10,7 @@ __pycache__/
 .ruff_cache/
 docs/site/leaderboard-data.js
 .vercel
+.pi/loops
+.pi/input-history.jsonl
+.agents/skills/inference-optimisation
+.pi/prompts
