@@ -89,6 +89,9 @@ struct PvitRopeParams {
 struct PvitSwigluParams {
   uint32_t rows, I, y_ld, out_ld;
 };
+struct PvitScaleAddParams {
+  uint32_t rows, D, y_ld, x_ld;
+};
 struct PvitMergeParams {
   uint32_t D, gw, t0, rows;
 };
@@ -403,6 +406,7 @@ void PixtralViT::encode(const Prepared& p, const Buffer& out) {
   Buffer qkv = alloc(size_t(3) * N * H * 2, "pvit_qkv");
   Buffer y = alloc(std::max(size_t(RC) * std::max(3 * H, 2 * I), size_t(MC) * PW) * 4, "pvit_y");
   Buffer hh = alloc(std::max(size_t(RC) * I, size_t(MC) * PW) * 2, "pvit_h");
+  Buffer sc = alloc(size_t(RC) * 4, "pvit_sc");
   const Buffer Qb = qkv.view(0, size_t(N) * H * 2), Kb = qkv.view(size_t(N) * H * 2, size_t(N) * H * 2),
                Vb = qkv.view(size_t(2) * N * H * 2, size_t(N) * H * 2);
   VitCmds cs;
@@ -460,9 +464,17 @@ void PixtralViT::encode(const Prepared& p, const Buffer& out) {
       e.use(vit_pipe("pvit_swiglu"));
       e.buf(0, y);
       e.buf(1, hh);
-      e.val(2, sp);
-      e.dispatch((uint32_t(I) + 255) / 256, uint32_t(rc), 1, 256);
-      vit_gemm(e, B.w2, hh, uint32_t(I), x.view(size_t(r0) * H * 4, size_t(rc) * H * 4), uint32_t(H), rc, true);
+      e.buf(2, sc);
+      e.val(3, sp);
+      e.dispatch(uint32_t(rc), 1, 1, 256);
+      vit_gemm(e, B.w2, hh, uint32_t(I), y, uint32_t(H), rc, false);
+      const PvitScaleAddParams ap{uint32_t(rc), uint32_t(H), uint32_t(H), uint32_t(H)};
+      e.use(vit_pipe("pvit_scale_add"));
+      e.buf(0, y);
+      e.buf(1, sc);
+      e.buf(2, x.view(size_t(r0) * H * 4, size_t(rc) * H * 4));
+      e.val(3, ap);
+      e.dispatch((uint32_t(H) + 255) / 256, uint32_t(rc), 1, 256);
     }
   }
   if (dbg_stop_ >= 0) {  // tests: the hidden state after `stop` blocks, fp32

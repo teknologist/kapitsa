@@ -215,6 +215,73 @@ static int kernel_checks() {
            untouched ? "untouched" : "CHANGED");
     fails += !lok;
   }
+  // 5. pvit_swiglu + pvit_scale_add: row 0 stays in half (scale 1), row 1 overflows half (~1.1e5 -> scale 4) and
+  // tests extreme negative gate (-100) without Inf/NaN.
+  {
+    struct PvitSwigluParams {
+      uint32_t rows, I, y_ld, out_ld;
+    };
+    struct PvitScaleAddParams {
+      uint32_t rows, D, y_ld, x_ld;
+    };
+    const uint32_t R = 3, I = 320, D = 64;
+    Buffer y = g.alloc(size_t(R) * 2 * I * 4), hh = g.alloc(size_t(R) * I * 2), sc = g.alloc(size_t(R) * 4);
+    Buffer x = g.alloc(size_t(R) * D * 4), dy = g.alloc(size_t(R) * D * 4);
+    for (uint32_t r = 0; r < R; ++r) {
+      for (uint32_t c = 0; c < I; ++c) {
+        y.as<float>()[r * 2 * I + c] = nd(rng) * 3.0f;
+        y.as<float>()[r * 2 * I + I + c] = nd(rng) * 3.0f;
+      }
+    }
+    y.as<float>()[1 * 2 * I + 7] = 320.0f;
+    y.as<float>()[1 * 2 * I + I + 7] = 350.0f;   // ~112,000 > 65,504 (FP16 max)
+    y.as<float>()[1 * 2 * I + 19] = -120.0f;     // exp(120) would overflow naive silu
+    y.as<float>()[1 * 2 * I + I + 19] = 500.0f;
+    y.as<float>()[2 * 2 * I + 3] = 5000.0f;
+    y.as<float>()[2 * 2 * I + I + 3] = 5000.0f;  // 2.5e7
+    const std::vector<float> y_in(y.as<float>(), y.as<float>() + R * 2 * I);
+    for (uint32_t i = 0; i < R * D; ++i) x.as<float>()[i] = nd(rng), dy.as<float>()[i] = nd(rng);
+    const std::vector<float> x0(x.as<float>(), x.as<float>() + R * D);
+    {
+      auto e = g.begin();
+      const PvitSwigluParams sp{R, I, 2 * I, I};
+      e->use(vit_pipe("pvit_swiglu"));
+      e->buf(0, y);
+      e->buf(1, hh);
+      e->buf(2, sc);
+      e->val(3, sp);
+      e->dispatch(R, 1, 1, 256);
+      const PvitScaleAddParams ap{R, D, D, D};
+      e->use(vit_pipe("pvit_scale_add"));
+      e->buf(0, dy);
+      e->buf(1, sc);
+      e->buf(2, x);
+      e->val(3, ap);
+      e->dispatch((D + 255) / 256, R, 1, 256);
+      e->commit_and_wait();
+    }
+    double max_rel = 0, add_err = 0;
+    bool finite_ok = sc.as<float>()[0] == 1.0f && sc.as<float>()[1] == 4.0f && sc.as<float>()[2] == 1024.0f;
+    for (uint32_t r = 0; r < R; ++r) {
+      const double s = sc.as<float>()[r];
+      for (uint32_t c = 0; c < I; ++c) {
+        const double a = y_in[r * 2 * I + c], b = y_in[r * 2 * I + I + c];
+        const double want = (a > -80.0 ? a / (1.0 + std::exp(-a)) : 0.0) * b;
+        const float hv = float(hh.as<_Float16>()[r * I + c]);
+        if (!std::isfinite(hv)) finite_ok = false;
+        const double got = double(hv) * s;
+        max_rel = std::max(max_rel, std::abs(got - want) / std::max(1.0, std::abs(want)));
+      }
+      for (uint32_t c = 0; c < D; ++c) {
+        const double want = double(x0[r * D + c]) + double(dy.as<float>()[r * D + c]) * s;
+        add_err = std::max(add_err, std::abs(double(x.as<float>()[r * D + c]) - want) / std::max(1.0, std::abs(want)));
+      }
+    }
+    const bool sok = finite_ok && max_rel < 2e-3 && add_err < 1e-6;
+    printf("%s pvit_swiglu + pvit_scale_add (scales %.0f/%.0f/%.0f): max rel %.2e, add %.2e\n",
+           sok ? "ok  " : "FAIL", sc.as<float>()[0], sc.as<float>()[1], sc.as<float>()[2], max_rel, add_err);
+    fails += !sok;
+  }
   return fails ? 1 : 0;
 }
 

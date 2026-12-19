@@ -76,18 +76,64 @@ struct PvitRopeParams {
 }
 
 // ---- SwiGLU ----
-// y rows (fp32 [rows, 2 * I], from the GEMM of w1 stacked on w3) -> out[r][c] = half(silu(w1 x) * w3 x). Thread =
-// (column, row).
+// y rows (fp32 [rows, 2 * I], from the GEMM of w1 stacked on w3) -> out[r][c] = half(silu(w1 x) * w3 x / scale[r]),
+// where scale[r] is an exact power of two >= 1 keeping the row within half's range (1.0 when max <= 32768). One
+// threadgroup per row; y[r][0..I) is overwritten in place with the unscaled fp32 SwiGLU values.
 struct PvitSwigluParams {
   uint rows, I, y_ld, out_ld;
 };
-[[kernel]] void pvit_swiglu(const device float* y [[buffer(0)]], device half* out [[buffer(1)]],
-                            constant PvitSwigluParams& p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+NI_INLINE float pvit_silu(float a) {
+  return a > -80.0f ? a / (1.0f + metal::precise::exp(-a)) : 0.0f;
+}
+[[kernel]] void pvit_swiglu(device float* y [[buffer(0)]], device half* out [[buffer(1)]],
+                            device float* scale [[buffer(2)]], constant PvitSwigluParams& p [[buffer(3)]],
+                            uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint nsg [[simdgroups_per_threadgroup]]) {
+  if (r >= p.rows) return;
+  threadgroup float smax[32];
+  const uint stride = nsg * 32;
+  device float* yr = y + size_t(r) * p.y_ld;
+  float mx = 0.0f;
+  for (uint c = tid; c < p.I; c += stride) {
+    const float v = pvit_silu(yr[c]) * yr[p.I + c];
+    yr[c] = v;
+    mx = max(mx, abs(v));
+  }
+  mx = simd_max(mx);
+  if (lane == 0) smax[sg] = mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    mx = lane < nsg ? smax[lane] : 0.0f;
+    mx = simd_max(mx);
+    if (lane == 0) {
+      float s = 1.0f, inv = 1.0f;
+      if (mx > 32768.0f) {
+        const uint e = (as_type<uint>(mx) >> 23) & 0xffu;
+        const uint shift = min(e - 141u, 113u);
+        s = as_type<float>((127u + shift) << 23);
+        inv = as_type<float>((127u - shift) << 23);
+      }
+      scale[r] = s;
+      smax[0] = inv;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = smax[0];
+  device half* orow = out + size_t(r) * p.out_ld;
+  for (uint c = tid; c < p.I; c += stride) orow[c] = half(yr[c] * inv);
+}
+
+// x[r][c] += y[r][c] * scale[r], undoing pvit_swiglu's per-row power-of-two scale after w2. Thread = (column, row).
+struct PvitScaleAddParams {
+  uint rows, D, y_ld, x_ld;
+};
+[[kernel]] void pvit_scale_add(const device float* y [[buffer(0)]], const device float* scale [[buffer(1)]],
+                               device float* x [[buffer(2)]], constant PvitScaleAddParams& p [[buffer(3)]],
+                               uint2 gid [[thread_position_in_grid]]) {
   const uint c = gid.x, r = gid.y;
-  if (c >= p.I || r >= p.rows) return;
-  const device float* yr = y + size_t(r) * p.y_ld;
-  const float a = yr[c];
-  out[size_t(r) * p.out_ld + c] = half(a / (1.0f + metal::precise::exp(-a)) * yr[p.I + c]);
+  if (c >= p.D || r >= p.rows) return;
+  x[size_t(r) * p.x_ld + c] += y[size_t(r) * p.y_ld + c] * scale[r];
 }
 
 // ---- the patch merger's input ----
