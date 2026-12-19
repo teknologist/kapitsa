@@ -31,6 +31,7 @@ constexpr int kGdp = std::count(kPattern.begin(), kPattern.end(), 'M');
 constexpr int kMqa = std::count(kPattern.begin(), kPattern.end(), '*');
 constexpr size_t kConv = 3 * (3072 + 9216 + 4608) * sizeof(float);
 constexpr size_t kRec = 24 * 64 * 128 * sizeof(float);
+constexpr size_t kReadout = kD * sizeof(uint16_t);
 constexpr size_t kKvRow = 256 * sizeof(uint16_t), kIndexRow = 128 * sizeof(uint16_t);
 constexpr size_t kKv = 2 * kKvRow + kIndexRow, kQueryRow = 4 * kIndexRow;
 
@@ -143,7 +144,7 @@ std::string NemoChonk::refusal(const std::string& dir) {
 }
 
 struct NemoChonk::Weights {
-  Buffer embed, output, last_readout;
+  Buffer embed, output, last_readout, last_streams;
   Connection final;
   std::array<Block, kGdp + kMqa> blocks;
   Buffer streams, x, shortcut, update, q, k, v, gate, decay, beta, att, iq, iw, scores, indices, counts;
@@ -166,7 +167,8 @@ struct NemoChonk::Weights {
     plan.hidden = kD;
     plan.formats = "NemoChonk BF16 + MXFP4 routed experts";
     plan.kv_per_pos = kMqa * kKv;
-    plan.slot_state = 4 * kGdp * (kConv + kRec);
+    // Live state, two turn checkpoints, a thinking-off prompt end and a system prefix.
+    plan.slot_state = 5 * (kGdp * (kConv + kRec) + kReadout);
     plan.ffn_ane = false;
     q20::SlotPlanes planes;
     constexpr uint32_t packed = 4096 * 768 / 2;
@@ -521,7 +523,10 @@ struct NemoChonk::Weights {
       if (b.router) moe(e, b, rows);
       write(b.ffn);
     }
-    if (!sample) return;
+    if (!sample) {
+      last_streams = streams.view(size_t(rows - 1) * 3 * kReadout, 3 * kReadout);
+      return;
+    }
     read(final, x);
     last_readout = x.view(size_t(rows - 1) * kD * sizeof(uint16_t), kD * sizeof(uint16_t));
     linear(e, last_readout, kD, 1, {{output, logits, 1}});
@@ -596,7 +601,7 @@ void NemoChonk::reset(Seq& s) {
 Checkpoint NemoChonk::new_checkpoint() {
   Checkpoint c;
   c.conv.push_back(Gpu::get().alloc(kGdp * kConv, "nc_conv"));
-  c.rec.push_back(Gpu::get().alloc(kGdp * kRec, "nc_state"));
+  c.rec.push_back(Gpu::get().alloc(kGdp * kRec + kReadout, "nc_state"));
   return c;
 }
 
@@ -636,13 +641,26 @@ void NemoChonk::encode_prefill(Encoder& e, Seq& s, int pos, int rows, const Samp
     if (snap && snap_row > pos && snap_row < pos + n) n = snap_row - pos;
     w_->forward(e, s, pos, n, sample && pos + n == end);
     pos += n;
-    if (snap && pos == snap_row) save(e, s, *snap, pos);
+    if (snap && pos == snap_row) {
+      if (pos < end) save_prefill_boundary(e, s, *snap, pos);
+      else save(e, s, *snap, pos);
+    }
   }
   if (sample) sample_logits(e, s, end, sp, step);
 }
 
-void NemoChonk::save_readout(Checkpoint& c) const {
-  const auto* row = w_->last_readout.as<uint16_t>();
+void NemoChonk::save_prefill_boundary(Encoder& e, const Seq& s, Checkpoint& c, int pos) {
+  save(e, s, c, pos);
+  // Only the last row needs the final normalization. Keep it with the checkpoint: the controls
+  // overwrite the shared activation buffers, and a different slot can run between chunks.
+  const Buffer row = c.rec[0].view(kGdp * kRec, kReadout);
+  bind(e, "nc_read", {w_->last_streams, w_->final.read, w_->final.norm, row});
+  e.dispatch(1, 1, 1, 256);
+}
+
+void NemoChonk::save_readout(Checkpoint& c, bool before_controls) const {
+  const Buffer src = before_controls ? c.rec[0].view(kGdp * kRec, kReadout) : w_->last_readout;
+  const auto* row = src.as<uint16_t>();
   c.readout.assign(row, row + kD);
 }
 

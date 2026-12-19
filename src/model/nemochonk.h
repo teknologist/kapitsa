@@ -23,8 +23,10 @@ class NemoChonk final : public Model {
   NemoChonk(const std::string& dir, int chunk, const q20::GroupWorld& world);
   q20::ExpertStore* expert_store();
   const float* logits() const;
+  // After an unsampled pass. A turn ending before [THINK][/THINK] can be a complete prompt.
+  void save_prefill_boundary(Encoder& e, const Seq& s, Checkpoint& c, int pos);
   // With the GPU turn held, after the prompt's last pass completes and before the next pass.
-  void save_readout(Checkpoint& c) const;
+  void save_readout(Checkpoint& c, bool before_controls = false) const;
   void encode_readout(Encoder& e, Seq& s, const Checkpoint& c, const SamplingParams& sp);
   ~NemoChonk() override;
   int vocab() const override { return 262144; }

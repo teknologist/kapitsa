@@ -348,7 +348,8 @@ int main(int argc, char** argv) {
       return start_need(options.model_dir, {}, 32, ctx, 2, budget).bytes;
     };
     check("KV: eight layers of BF16 keys, values and index keys per token", plan.kv_per_pos, 10240);
-    const size_t floor = 16037446978, pinned_floor = 15500576066;
+    check("store: live state, four checkpoints and their readout storage", plan.slot_state == 158300160, 1);
+    const size_t floor = 16100816194, pinned_floor = 15563945282;
     check("store: reject a budget one byte short", need(4096, floor - 1) == floor &&
               planned_group_world(plan, 2, 4096, floor - 1).st.bytes == plan.store_least - 1, 1);
     check("store: three layers fit at the exact startup budget", need(4096, floor) == floor &&
@@ -385,6 +386,16 @@ int main(int argc, char** argv) {
     check("effort none: suppress the opening [THINK] token", next.think_cap == 0 && next.reasoning_tokens == 0, 1);
     check("greedy: new question after prefix restore", first.content == "7" && next.content == "8" &&
               first.finish_reason == "stop" && next.finish_reason == "stop", 1);
+    const auto off_repeat = engine.chat(r, accept);
+    check("Tekken: repeated thinking-off prompt includes both controls", off_repeat.cached_tokens, next.prompt_tokens);
+    check("Tekken: replay retains the answer without reasoning",
+          off_repeat.content == next.content && off_repeat.finish_reason == "stop" && off_repeat.reasoning_tokens == 0, 1);
+    ChatRequest constrained_off = r;
+    constrained_off.grammar = json_grammar(ojson{{"const", 7}});
+    const auto masked_off = engine.chat(constrained_off, accept);
+    check("Tekken: a cached control pair does not replay the previous sample or mask",
+          masked_off.cached_tokens == next.prompt_tokens && masked_off.finish_reason == "stop" &&
+              ojson::parse(masked_off.content, nullptr, false) == 7, 1);
     r.messages.push_back({{"role", "assistant"}, {"content", "Eight."}});
     r.messages.push_back({{"role", "user"}, {"content", "Give the number 9."}});
     const auto branch = engine.chat(r, accept);
@@ -407,6 +418,8 @@ int main(int argc, char** argv) {
     r.effort = "low";
     r.max_tokens = 128;
     const auto low = engine.chat(r, accept);
+    check("Tekken: enabling reasoning restores the row before the thinking-off controls",
+          low.cached_tokens == low.prompt_tokens && low.prompt_tokens == direct.prompt_tokens - 2, 1);
     check("low: reasoning allowed", low.content == "41" && low.reasoning_tokens > 0, 1);
     const auto repeat = engine.chat(r, accept);
     check("Tekken: identical headerless prompt reuses all rows", repeat.cached_tokens, low.prompt_tokens);

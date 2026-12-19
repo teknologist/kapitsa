@@ -723,6 +723,9 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     if (lili_) s.lseq = lili_->new_seq();
     s.ckpts.push_back({model_->new_checkpoint()});
     s.ckpts.push_back({model_->new_checkpoint()});
+    // The thinking-off prompt ends two tokens after the turn. Keep both positions: a new
+    // answer replaces the controls, but an identical request can skip them altogether.
+    if (nemochonk_) s.ckpts.push_back({model_->new_checkpoint(), false, false, true});
     if (prefix_ckpt_) s.ckpts.push_back({model_->new_checkpoint(), false, true});
     for (size_t i = 0; i < s.ckpts.size(); ++i) {  // (the prefix checkpoint has no drafter snapshot: null)
       if (dfl_) s.dckpts.push_back(s.ckpts[i].prefix ? nullptr : dfl_->new_seq());
@@ -3800,6 +3803,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   int p = start;
   int last_chunk_row = 0;
   int saved_ckpt = -1;  // the checkpoint this prefill saves (DFlash2: its ring snapshot follows the prompt commit)
+  // Slot order: two turn checkpoints, NemoChonk's control pair, then the optional system prefix.
+  TurnCheckpoint* const control_end = nemochonk_ ? &slot.ckpts[2] : nullptr;
+  const bool save_controls = control_end && boundary >= 0 && boundary < n;
   // The checkpoint this request's turn boundary overwrites: an invalid one, else one saved at a tool
   // response, else the oldest (NI_QUERY_CKPT=0: the oldest of all, as before). The template renders the
   // assistant turns after the last user query with their reasoning and those before it without, so when
@@ -3822,8 +3828,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   auto victim = [&]() {
     auto rank = [&](const TurnCheckpoint& k) { return k.pos < 0 ? 0 : keep_query && k.query ? 2 : 1; };
     TurnCheckpoint* c = nullptr;
-    for (auto& k : slot.ckpts)
-      if (!k.prefix && (!c || rank(k) < rank(*c) || (rank(k) == rank(*c) && k.pos < c->pos))) c = &k;
+    for (auto& k : slot.ckpts) {
+      if (k.prefix || &k == control_end) continue;
+      if (!c || rank(k) < rank(*c) || (rank(k) == rank(*c) && k.pos < c->pos)) c = &k;
+    }
     logd("checkpoints: %s boundary at %d overwrites %s", query ? "query" : "tool", boundary,
          c->pos < 0 ? "an empty one" : (std::string(c->query ? "query" : "tool") + " at " + std::to_string(c->pos)).c_str());
     c->temporary = false;
@@ -4178,7 +4186,11 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       model_->save(*e, s, slot.ckpts[0], p);
     }
     if (p == pbound) model_->save(*e, s, *prefix_slot(), pbound);
-    if (p == boundary) model_->save(*e, s, *victim(), boundary);
+    if (p == boundary) {
+      if (save_controls) nemochonk_->save_prefill_boundary(*e, s, *victim(), boundary);
+      else model_->save(*e, s, *victim(), boundary);
+    }
+    if (save_controls && p == n) model_->save(*e, s, *control_end, n);
     // DFlash2: once every prompt row is captured (a rerun included), disarm the hook and project the rows into
     // the drafter's ring: behind the trunk's command buffer, encoded while the GPU runs it (the first token
     // does not wait for it; the first drafting pass is queued after it), or in it with NI_MTP_DEFER=0
@@ -4223,8 +4235,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     }
   }
   e->wait();
-  if (nemochonk_ && saved_ckpt >= 0 && boundary == n)
-    nemochonk_->save_readout(slot.ckpts[size_t(saved_ckpt)]);
+  if (nemochonk_ && !repeat) {
+    if (saved_ckpt >= 0) nemochonk_->save_readout(slot.ckpts[size_t(saved_ckpt)], save_controls);
+    if (save_controls) nemochonk_->save_readout(*control_end);
+  }
   // NI_VPF: the short suffix's rows ran as verify passes, whose sampler wrote one token per row; the last row's is
   // the reply's first token (the small-prefill path samples it in its last chunk's pass instead)
   if (vpf_samp >= 0) s.tokens()[n] = q35_->samples()[vpf_samp];
