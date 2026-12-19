@@ -39,7 +39,8 @@ struct ResponsesRequest {
 };
 
 // The request as a chat request. Throws ApiError: 400 for a malformed request or an unknown previous_response_id.
-ResponsesRequest responses_request(const ojson& body, const ResponseStore& store);
+ResponsesRequest responses_request(const ojson& body, const ResponseStore& store,
+                                   CallFormat format = CallFormat::QwenXml);
 
 // {"error":{"message":..,"type":..,"param":..,"code":..}}
 ojson responses_error(const std::string& message, const std::string& type, const std::string& code = "",

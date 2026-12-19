@@ -139,7 +139,7 @@ inline bool is_Lmo(uint32_t c) { return c >= 0x80 && in_table(kModOther, c); }  
 // |\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // Each alternative is matched as the regex engine does (first alternative that matches, greedy with
 // backtracking): A* B+ backtracks A* until a B follows.
-void pretokenize_word_split(const std::string& s, std::vector<std::string>& out, bool o200k) {
+void pretokenize_word_split(const std::string& s, std::vector<std::string>& out, bool o200k, bool v15 = false) {
   std::vector<CP> cps = to_cps(s);
   const size_t n = cps.size();
   auto at = [&](size_t i) { return cps[i].c; };
@@ -180,7 +180,17 @@ void pretokenize_word_split(const std::string& s, std::vector<std::string>& out,
       while (B(a_end)) ++a_end;
       j = contraction(a_end);
     }
-    // 3. \p{N} (Tekken) or \p{N}{1,3} (O200k)
+    // Tekken v15 groups digits in threes from the right, not from the left as O200k does.
+    if (v15 && j == i && is_N(at(i))) {
+      size_t end = i + 1;
+      while (end < n && is_N(at(end))) ++end;
+      while (i < end) {
+        j = i + 1 + (end - i - 1) % 3;
+        out.emplace_back(s, cps[i].off, (j < n ? cps[j].off : s.size()) - cps[i].off);
+        i = j;
+      }
+      continue;
+    }
     if (j == i && is_N(at(i))) {
       size_t k = i + 1;
       if (o200k)
@@ -550,19 +560,15 @@ void Tokenizer::load(const std::string& path) {
     ++rank;
   }
   added_.clear();
-  std::fill(std::begin(added_first_), std::end(added_first_), false);
   for (auto& a : j["added_tokens"]) {
     int id = a["id"];
     std::string content = a["content"];
-    if (!content.empty()) {
-      added_first_[uint8_t(content[0])] = true;
-      added_.push_back({content, id});
-    }
+    if (!content.empty()) added_.push_back({content, id});
     id_to_bytes_[id] = content;
     special_[id] = a.value("special", false);
     added_id_[id] = true;
   }
-  std::sort(added_.begin(), added_.end(), [](auto& x, auto& y) { return x.first.size() > y.first.size(); });
+  index_added();
   const char* split_name = split_ == Split::O200k ? "o200k"
                          : split_ == Split::Tekken ? "tekken"
                          : split_ == Split::Flint ? "flint"
@@ -619,15 +625,41 @@ __attribute__((noinline)) static void merge_long_piece(std::vector<int>& sym,
   for (int i = 0; i >= 0; i = nodes[i].next) sym.push_back(nodes[i].token);
 }
 
-void Tokenizer::bpe(const std::string& word, std::vector<int>& out) const {
-  {
-    std::lock_guard<std::mutex> lk(cache_mu_);
-    auto it = cache_.find(word);
-    if (it != cache_.end()) {
-      out.insert(out.end(), it->second.begin(), it->second.end());
-      return;
+// Short pieces fit on the stack. Keep the rank of each adjacent pair: a merge changes only its two neighbors.
+static void merge_short_piece(std::vector<int>& sym,
+                              const std::unordered_map<uint64_t, std::pair<int, int>>& merges) {
+  struct Edge { int rank, id; };
+  Edge pairs[64];
+  auto lookup = [&](int a, int b) {
+    auto it = merges.find((uint64_t(uint32_t(a)) << 32) | uint32_t(b));
+    return it != merges.end() ? Edge{it->second.first, it->second.second} : Edge{INT32_MAX, -1};
+  };
+  for (size_t j = 1; j < sym.size(); ++j) pairs[j - 1] = lookup(sym[j - 1], sym[j]);
+  while (sym.size() > 1) {
+    size_t first = 0;
+    for (size_t i = 1; i + 1 < sym.size(); ++i)
+      if (pairs[i].rank < pairs[first].rank) first = i;
+    if (pairs[first].rank == INT32_MAX) break;
+    // Replace every occurrence of the chosen pair from left to right before choosing another rank.
+    const int a = sym[first], b = sym[first + 1], id = pairs[first].id;
+    size_t dst = first;
+    for (size_t i = first; i < sym.size(); ++i) {
+      if (i + 1 < sym.size() && sym[i] == a && sym[i + 1] == b) {
+        sym[dst] = id;
+        if (dst > 0) pairs[dst - 1] = lookup(sym[dst - 1], id);
+        ++i;
+        if (i + 1 < sym.size()) pairs[dst] = lookup(id, sym[i + 1]);
+      } else {
+        sym[dst] = sym[i];
+        if (i + 1 < sym.size()) pairs[dst] = pairs[i];
+      }
+      ++dst;
     }
+    sym.resize(dst);
   }
+}
+
+void Tokenizer::bpe(const std::string& word, std::vector<int>& out) const {
   if (ignore_merges_) {
     std::string u;
     for (unsigned char b : word) {
@@ -651,9 +683,12 @@ void Tokenizer::bpe(const std::string& word, std::vector<int>& out) const {
   for (unsigned char b : word) sym.push_back(byte_id_[b]);
   int rounds = 0;
   while (sym.size() > 1) {
-    // Short pieces and repetitive runs usually finish in a few cheap linear passes.
-    // Bound those scans before switching a still-long piece to local edge updates.
-    if (sym.size() > 64 && rounds++ == 8) {
+    if (sym.size() <= 64) {
+      merge_short_piece(sym, merges_);
+      break;
+    }
+    // Repetitive runs usually shrink in a few linear passes. Bound the scans for still-long pieces.
+    if (rounds++ == 8) {
       merge_long_piece(sym, merges_);
       break;
     }
@@ -693,31 +728,70 @@ void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out) con
   if (text.empty()) return;
   std::vector<std::string> words;
   if (split_ == Split::Flint) pretokenize_flint(nfc_ ? nfc(text) : text, words);
+  else if (split_ == Split::TekkenV15) pretokenize_word_split(text, words, false, true);
   else if (split_ == Split::Tekken) pretokenize_tekken(nfc_ ? nfc(text) : text, words);
   else if (split_ == Split::O200k) pretokenize_o200k(nfc_ ? nfc(text) : text, words);
   else pretokenize(nfc_ ? nfc(text) : text, words);
-  for (auto& w : words) bpe(w, out);
+  // Repeated histories hit the word cache in runs. Bound the work under the lock and merge misses outside it.
+  for (size_t i = 0; i < words.size();) {
+    const size_t end = std::min(i + 256, words.size());
+    {
+      std::lock_guard<std::mutex> lk(cache_mu_);
+      while (i < end) {
+        auto it = cache_.find(words[i]);
+        if (it == cache_.end()) break;
+        out.insert(out.end(), it->second.begin(), it->second.end());
+        ++i;
+      }
+    }
+    if (i < end) bpe(words[i++], out);
+  }
+}
+
+// A literal '[' or '<' in code need not test every added token. Keep the old order for find() and duplicates.
+void Tokenizer::index_added() {
+  std::sort(added_.begin(), added_.end(), [](auto& a, auto& b) { return a.first.size() > b.first.size(); });
+  std::fill(std::begin(added_first_), std::end(added_first_), false);
+  added_trie_.clear();
+  added_trie_.emplace_back();
+  for (const auto& [text, id] : added_) {
+    added_first_[uint8_t(text.front())] = true;
+    size_t node = 0;
+    for (uint8_t b : text) {
+      const auto [it, fresh] = added_trie_[node].next.try_emplace(b, added_trie_.size());
+      node = it->second;
+      if (fresh) added_trie_.emplace_back();
+    }
+    if (added_trie_[node].id < 0) added_trie_[node].id = id;
+  }
 }
 
 std::vector<int> Tokenizer::encode(const std::string& text, size_t split_at, int* split_index) const {
   std::vector<int> out;
   size_t start = 0, i = 0;
   while (i < text.size()) {
-    bool hit = false;
     if (added_first_[uint8_t(text[i])]) {
-      for (auto& [content, id] : added_) {
-        if (text.compare(i, content.size(), content) == 0) {
-          encode_plain(text.substr(start, i - start), out);
-          if (split_index && i == split_at) *split_index = int(out.size());
-          out.push_back(id);
-          i += content.size();
-          start = i;
-          hit = true;
-          break;
+      size_t node = 0, end = i;
+      int id = -1;
+      for (size_t j = i; j < text.size(); ++j) {
+        const auto& next = added_trie_[node].next;
+        const auto it = next.find(uint8_t(text[j]));
+        if (it == next.end()) break;
+        node = it->second;
+        if (added_trie_[node].id >= 0) {  // the last complete token on this path is the longest match
+          id = added_trie_[node].id;
+          end = j + 1;
         }
       }
+      if (id >= 0) {
+        encode_plain(text.substr(start, i - start), out);
+        if (split_index && i == split_at) *split_index = int(out.size());
+        out.push_back(id);
+        start = i = end;
+        continue;
+      }
     }
-    if (!hit) ++i;
+    ++i;
   }
   encode_plain(text.substr(start), out);
   return out;

@@ -69,12 +69,13 @@ static Source source_of(const ojson& it) {
   return s;
 }
 
-std::vector<Source> image_sources(const ojson& messages) {
+std::vector<Source> image_sources(const ojson& messages, bool string_parts_are_text) {
   std::vector<Source> out;
   if (!messages.is_array()) return out;
   for (const ojson& m : messages) {
     if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) continue;
     for (const ojson& it : m["content"]) {
+      if (string_parts_are_text && it.is_string()) continue;
       if (is_image_part(it)) out.push_back(source_of(it));
       else if (is_video_part(it))
         throw Error("video input is not supported: Kapitsa takes images only (image_url parts with a data: or "

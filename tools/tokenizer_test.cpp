@@ -6,6 +6,7 @@
 // token per piece on the same tokenizer.json). load() must take the split only for exactly Flint's Sequence.
 //   tokenizer_test   exit status 1 if any check fails
 #include "tokenizer/tokenizer.h"
+#include "api/common.h"
 
 #include <nlohmann/json.hpp>
 
@@ -137,7 +138,8 @@ void load(ni::Tokenizer& tok, const json& j) {
   }
   close(fd);
   std::ofstream(path) << j.dump();
-  tok.load(path);
+  if (j.contains("special_tokens")) tok.load_tekken(path);
+  else tok.load(path);
   unlink(path.c_str());
 }
 
@@ -177,6 +179,37 @@ std::vector<int> reference_bpe(std::string_view text, const json& vocab, const j
     }
     ids.swap(next);
   }
+}
+
+void check_tekken_v15() {
+  json bytes = json::array();
+  auto add = [&](const std::string& raw) {
+    bytes.push_back({{"rank", bytes.size()}, {"token_bytes", ni::api::base64_encode(raw)}});
+  };
+  for (int b = 0; b < 256; ++b) add(std::string(1, char(b)));
+  for (const char* s : {"12", "23", "34", "45", "56", "67", "123", "234", "345", "456", "567"}) add(s);
+  const json j = {{"config", {{"version", "v15"}, {"default_num_special_tokens", 2}, {"default_vocab_size", bytes.size() + 2}}},
+                  {"special_tokens", json::array({{{"rank", 0}, {"token_str", "[INST]"}},
+                                                 {{"rank", 1}, {"token_str", "[/INST]"}}})},
+                  {"vocab", bytes}};
+  ni::Tokenizer tok;
+  load(tok, j);
+  check(tok.encode("[INST]1234567[/INST]") == std::vector<int>({0, 51, 265, 268, 1}),
+        "Tekken v15: special token ids are absolute, byte ranks offset, digit triples grouped from the right");
+  const std::string raw = "e\xcc\x81\xf0\x9f\x8c\x8d";
+  check(tok.decode(tok.encode(raw)) == raw, "Tekken v15: preserve decomposed Unicode and split UTF-8 bytes");
+  int boundary = -1;
+  std::string digits;
+  for (int i = 0; i < 513; ++i) digits += i == 256 ? "456" : "123";
+  std::vector<int> expected(513, tok.find("123"));
+  expected[256] = tok.find("456");
+  check(tok.encode(digits) == expected && tok.encode(digits) == expected,
+        "Tekken v15: a miss between two runs of cached words keeps every word in order");
+  const std::string code = "a[i] < b[j] && [INS";
+  const auto ids = tok.encode(code + "[INST][/INST]", code.size(), &boundary);
+  check(boundary == int(code.size()) && ids.size() == code.size() + 2 && ids[boundary] == 0 && ids.back() == 1 &&
+            tok.decode(ids) == code + "[INST][/INST]",
+        "Tekken v15: failed control prefixes leave the next control and split intact");
 }
 
 void check_bpe_merges() {
@@ -418,6 +451,7 @@ int main() {
   const Case& digits = kCases[3];  // digits in threes
   check(other.encode(digits.text) != want(digits), "a Sequence other than Flint's keeps the default split");
 
+  check_tekken_v15();
   check_bpe_merges();
   check_lmstudio_pretokenizer();
   check_o200k_pretokenizer();
@@ -457,7 +491,10 @@ int main() {
     av["b"] = 1;
     json aj = {{"added_tokens", json::array({{{"id", 2}, {"content", "@@TOOL@@"}, {"special", true}},
                                              {{"id", 3}, {"content", "<|im_end|>"}, {"special", true}},
-                                             {{"id", 4}, {"content", ""}, {"special", true}}})},
+                                             {{"id", 4}, {"content", ""}, {"special", true}},
+                                             {{"id", 5}, {"content", "@@"}, {"special", true}},
+                                             {{"id", 6}, {"content", "@@aba"}, {"special", false}},
+                                             {{"id", 7}, {"content", "é"}, {"special", false}}})},
                {"normalizer", nullptr},
                {"pre_tokenizer", nullptr},
                {"model", {{"type", "BPE"}, {"vocab", av}, {"merges", json::array()}}}};
@@ -469,6 +506,11 @@ int main() {
     check(got == want_ids && split_idx == 2,
           "added_tokens not starting with '<' or '[' are recognized whole, set split_index, and skip empty content",
           "ids " + ids_str(got) + ", split_index " + std::to_string(split_idx));
+    split_idx = -1;
+    check(atok.encode("@@aba@@abé", 3, &split_idx) == std::vector<int>({6, 5, 0, 1, 7}) && split_idx == -1,
+          "the longest added token wins, a partial match falls back, and split_at inside a match stays unset");
+    check(atok.encode("é@@aba", 2, &split_idx) == std::vector<int>({7, 6}) && split_idx == 1,
+          "a split after a multibyte added token uses a byte offset and counts token ids");
   }
 
   printf("%d passed, %d failed\n", passes, fails);

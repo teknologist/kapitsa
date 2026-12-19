@@ -1,5 +1,7 @@
 # Concatenates src/kernels/common.h, quant.h, iq.h, kflash.h, kv_int8.h + every *.metal into one C++ string literal.
 file(READ ${SRC_DIR}/common.h COMMON)
+file(READ ${SRC_DIR}/nemochonk.h NC)
+set(NC_PREFIX "${COMMON}\n${NC}")
 file(READ ${SRC_DIR}/quant.h QUANT)
 file(READ ${SRC_DIR}/iq.h IQ)
 string(APPEND COMMON "\n${QUANT}\n${IQ}")
@@ -13,12 +15,18 @@ set(ALL "${COMMON}\n")
 # Format lookup checks the base library first. These units contain base entry
 # points and supply no declarations needed by the format instantiations.
 set(BASE_ONLY
-  clover.metal exl3moe.metal qwen4.metal verify8_fuse.metal
+  clover.metal exl3moe.metal nemochonk.metal qwen4.metal verify8_fuse.metal
   verify8_packed_coeff.metal vit.metal zq2moe.metal zqwen4v.metal)
 foreach(m ${METALS})
   file(READ ${m} BODY)
   string(REGEX REPLACE "#include \"(common|kv_int8)\\.h\"" "" BODY "${BODY}")
   get_filename_component(n ${m} NAME)
+  if(n STREQUAL "nemochonk_t.metal")
+    string(REPLACE "#include \"nemochonk.h\"" "" NC_TENSOR "${BODY}")
+    continue()
+  elseif(n STREQUAL "nemochonk.metal")
+    string(REPLACE "#include \"nemochonk.h\"" "${NC}" BODY "${BODY}")
+  endif()
   list(FIND BASE_ONLY "${n}" base_only_index)
   set(SECTION "\n// ---- ${n} ----\n${BODY}\n")
   if(NOT base_only_index EQUAL -1)
@@ -28,3 +36,4 @@ foreach(m ${METALS})
 endforeach()
 # Split into chunks: MSVC-style literal limits don't apply to clang, but keep delimiters unique.
 file(WRITE ${OUT} "// generated\nnamespace ni { extern const char* const kKernelSource; const char* const kKernelSource = R\"NIKERNEL(${ALL})NIKERNEL\"; }\n")
+file(APPEND ${OUT} "namespace ni { extern const char* const kNemoChonkTensorSource; const char* const kNemoChonkTensorSource = R\"NIKERNEL(${NC_PREFIX}\n${NC_TENSOR})NIKERNEL\"; }\n")

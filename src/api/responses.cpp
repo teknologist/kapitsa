@@ -246,7 +246,7 @@ bool ResponseStore::get(const std::string& id, ojson* items) const {
   return true;
 }
 
-ResponsesRequest responses_request(const ojson& body, const ResponseStore& store) {
+ResponsesRequest responses_request(const ojson& body, const ResponseStore& store, CallFormat format) {
   if (!body.is_object()) bad("the request body must be a JSON object");
   ResponsesRequest q;
   // the conversation: the stored one this request continues, then its input
@@ -306,6 +306,7 @@ ResponsesRequest responses_request(const ojson& body, const ResponseStore& store
   // where OpenAI defaults it to true: coding agents send their tools without it and stay unconstrained)
   {
     OutputSpec spec;
+    spec.call_format = format;
     const ojson text = body.contains("text") && body["text"].is_object() ? body["text"] : ojson::object();
     if (text.contains("format") && !text["format"].is_null()) {
       const ojson& f = text["format"];

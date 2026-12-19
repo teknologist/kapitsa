@@ -50,6 +50,7 @@
 #include "model/flint.h"
 #include "model/inkling2.h"
 #include "model/kflash_budget.h"
+#include "model/nemochonk.h"
 #include "model/nemotron_h.h"
 #include "model/qwen35.h"
 #include "model/qwen4_exp.h"
@@ -130,7 +131,8 @@ std::vector<Window> corpus_windows(const std::string& corpus, const std::string&
   }
   if (docs.empty()) fatal("%s: no \"### FILE:\" sections", corpus.c_str());
   Tokenizer tok;
-  tok.load(model_dir + "/tokenizer.json");
+  if (NemoChonk::is_model(model_dir)) tok.load_tekken(model_dir + "/tekken.json");
+  else tok.load(model_dir + "/tokenizer.json");
   std::vector<Window> ws;
   for (int i = 0; i < n; ++i) {
     Window w;
@@ -233,17 +235,20 @@ int main(int argc, char** argv) {
     else if (a == "--list-paths") list_paths = true;
     else fatal("unknown argument %s", a.c_str());
   }
-  if (list_paths) {  // the classes below, in the order they are tried, from config.json alone
-    if (!std::filesystem::exists(dir + "/config.json")) fatal("%s: no config.json", dir.c_str());
+  const bool nemo = NemoChonk::is_model(dir);
+  if (list_paths) {
+    if (!has_model_config(dir)) fatal("%s: no config.json", dir.c_str());
     LoopKv kv = LoopKv::last_loop;
     if (!loop_kv.empty() && !parse_loop_kv(loop_kv, &kv)) fatal("--loop-kv: last-loop or per-loop");
-    const char* has = Qwen4Exp::is_model(dir) || Flint::is_model(dir) ? "step,verify"
+    const char* has = nemo ? "step"
+                      : Qwen4Exp::is_model(dir) || Flint::is_model(dir) ? "step,verify"
                       : Inkling2::is_model(dir)                       ? "step"
                       : Dory::is_model(dir) ? (kv == LoopKv::per_loop ? "step,verify" : "step")
                                             : "step,verify,batch";
     printf("%s\n", has);
     return 0;
   }
+  if (nemo && paths_arg != "step") fatal("NemoChonk supports --paths step only");
   const std::vector<std::string> paths = split(paths_arg, ',');
   for (const auto& p : paths)
     if (p != "step" && p != "verify" && p != "batch") fatal("--paths: unknown path %s (step, verify, batch)", p.c_str());
@@ -291,7 +296,16 @@ int main(int argc, char** argv) {
   Dory* dory = nullptr;
   Inkling2* ink2 = nullptr;
   Flint* fl = nullptr;
-  if (Qwen4Exp::is_model(dir)) {
+  NemoChonk* nc = nullptr;
+  if (nemo) {
+    int ctx = 0;
+    for (const auto& w : wins) ctx = std::max(ctx, w.L0 + w.W + 64);
+    const auto plan = model_plan(dir, chunk);
+    auto m = std::make_unique<NemoChonk>(dir, chunk, planned_group_world(plan, std::min(members, int(wins.size())),
+                                                                         ctx, default_mem_budget()));
+    nc = m.get();
+    model = std::move(m);
+  } else if (Qwen4Exp::is_model(dir)) {
     // the default memory budget, not the engine's (which sets its slots' state and KV apart): a Q2_0 pack's expert
     // store, and so which routed experts stream, may differ from a served model's (NI_EXPERT_STORE pins it). The
     // store holds the same expert bytes either way: the logits do not depend on its size
@@ -325,6 +339,7 @@ int main(int argc, char** argv) {
   Model& m = *model;
   const int V = m.vocab();
   auto logits = [&]() -> const float* {
+    if (nc) return nc->logits();
     return q ? q->logits() : nh ? nh->logits() : fl ? fl->logits() : ink2 ? ink2->logits() : dory->logits();
   };
   auto begin_pass = [&] { return m.grouped_passes() ? g.begin_grouped() : g.begin(); };
@@ -479,6 +494,7 @@ int main(int argc, char** argv) {
         p0 += T;
       }
       t_prefill += now_ms() - t0;
+      if (Encoder::profiling()) Encoder::profile_report(1);
       prefilled += w.L0;
       put_row(outs[0], pre_rec[size_t(grp[j] - wins.data())], logits(), w.toks[size_t(w.L0)]);  // the sampled row
       auto e = g.begin();
@@ -630,7 +646,7 @@ int main(int argc, char** argv) {
     printf("%-6s %ld rows: next-token NLL %.4f, top-1 = next token %.4f -> %s\n", o.name.c_str(), o.done,
            o.done ? o.nll / double(o.done) : 0.0, o.done ? double(o.hits) / double(o.done) : 0.0, o.dir.c_str());
   }
-  printf("%zu windows, %ld prefilled tokens in %.1f s; %.1f s in all\n", wins.size(), prefilled, t_prefill / 1000,
+  printf("%zu windows, %ld prefilled tokens in %.3f s; %.1f s in all\n", wins.size(), prefilled, t_prefill / 1000,
          (now_ms() - t_start) / 1000);
   return 0;
 }

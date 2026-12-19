@@ -392,7 +392,7 @@ struct QsaSelParams {
   uint pos0;
   uint ratio;
   uint topb;     // blocks kept (budget / ratio)
-  uint s_ld;     // floats per score row
+  uint s_ld;     // entries per score row
   uint i_ld;     // entries per index row (>= topb * ratio + ratio - 1)
 };
 [[kernel]] void qsa_score(const device float* iq [[buffer(0)]], const device float* bk [[buffer(1)]],
@@ -468,8 +468,8 @@ constant constexpr uint QSA_NT = QSA_RPG * QSA_SUB;  // one thread per (row, key
 // at offsets from a scan of the per-thread counts.
 // MASK (qsa_select_mask): the selection as a bit row instead (idx [R, i_ld] words; bit k of word k / 32 = key k;
 // i_ld = ceil(keys / 32)), every bit set for dense rows (the causal limit applies in the attention kernel).
-template <bool MASK>
-NI_INLINE void qsa_select_impl(const device float* score, device uint* idx, device uint* cnt, constant QsaSelParams& p,
+template <bool MASK, typename Key>
+NI_INLINE void qsa_select_impl(const device Key* score, device uint* idx, device uint* cnt, constant QsaSelParams& p,
                                uint r, uint tid, uint ntg, threadgroup atomic_uint* hist, threadgroup uint* scan,
                                threadgroup uint* sel) {
   const uint pos = p.pos0 + r, n = pos + 1, nb = n / p.ratio;
@@ -485,10 +485,10 @@ NI_INLINE void qsa_select_impl(const device float* score, device uint* idx, devi
   }
   if (MASK)
     for (uint i = tid; i < p.i_ld; i += ntg) out[i] = 0u;
-  const device uint* key = (const device uint*)(score + r * p.s_ld);
+  const device Key* key = score + r * p.s_ld;
   // radix select: prefix = the threshold's bits found so far, rank = how many of the topb are still to place
   uint prefix = 0, pmask = 0, rank = p.topb;
-  for (int shift = 24; shift >= 0; shift -= 8) {
+  for (int shift = int(sizeof(Key) * 8) - 8; shift >= 0; shift -= 8) {
     for (uint i = tid; i < 256; i += ntg) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint j = tid; j < nb; j += ntg) {
@@ -565,8 +565,8 @@ NI_INLINE void qsa_select_impl(const device float* score, device uint* idx, devi
   for (uint i = tid; tail0 + i < n; i += ntg) out[base + i] = tail0 + i;
   if (tid == 0) cnt[r] = base + (n - tail0);
 }
-#define NI_QSA_SELECT(NAME, MASK)                                                                              \
-  [[kernel]] void NAME(const device float* score [[buffer(0)]], device uint* idx [[buffer(1)]],                \
+#define NI_QSA_SELECT(NAME, MASK, KEY)                                                                         \
+  [[kernel]] void NAME(const device KEY* score [[buffer(0)]], device uint* idx [[buffer(1)]],                  \
                        device uint* cnt [[buffer(2)]], constant QsaSelParams& p [[buffer(3)]],                 \
                        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],      \
                        uint ntg [[threads_per_threadgroup]]) {                                                 \
@@ -575,8 +575,9 @@ NI_INLINE void qsa_select_impl(const device float* score, device uint* idx, devi
     threadgroup uint sel[2];                                                                                   \
     qsa_select_impl<MASK>(score, idx, cnt, p, r, tid, ntg, hist, scan, sel);                                   \
   }
-NI_QSA_SELECT(qsa_select, false)
-NI_QSA_SELECT(qsa_select_mask, true)
+NI_QSA_SELECT(qsa_select, false, uint)
+NI_QSA_SELECT(qsa_select_mask, true, uint)
+NI_QSA_SELECT(nc_select, false, ushort)
 
 // ---- The fused QSA chain (NI_QSA_FUSE): qsa_prep + qsa_block + qsa_score + qsa_select in one dispatch ----
 // One threadgroup of 1024 threads per row; grid: R x 1024. It computes what the four-dispatch chain computes (the
@@ -675,7 +676,7 @@ NI_QSA_SELECT(qsa_select_mask, true)
   }
   // -- qsa_select, verbatim (this row's scores made visible by the device-scope barrier) --
   threadgroup_barrier(mem_flags::mem_device);
-  qsa_select_impl<false>(score, idx, cnt, ps, r, tid, ntg, hist, scan, sel);
+  qsa_select_impl<false>((const device uint*)score, idx, cnt, ps, r, tid, ntg, hist, scan, sel);
 }
 
 // Attention of R rows over their own key lists (idx / cnt from qsa_select): split-K partials as attn_rows_partial

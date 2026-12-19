@@ -46,6 +46,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -737,6 +738,15 @@ void chat_events() {
                              chunk(R"({"tool_calls":[)" + tool("call_A", "/a", 0) + "," + tool("call_B", "/b", 1) + "]}") +
                              chunk(R"({"tool_calls":[)" + tool("call_C", "/c", 2) + "]}");
     check(s == want, "chat stream: a delta's reasoning, text and calls are a chunk each, in that order", s);
+  }
+  {
+    ChatCompletionsStream shown("chatcmpl-1", "m", 123, ChatReasoning(ojson::object(), CallFormat::NemoChonk));
+    ChatCompletionsStream hidden("chatcmpl-1", "m", 123, ChatReasoning({{"include_reasoning", false}}, CallFormat::NemoChonk));
+    ChatDelta d = reasoning("Check.");
+    d.content = "OK";
+    check(shown.delta(d) == chunk(R"({"reasoning_content":"Check.","reasoning":"Check."})") + chunk(R"({"content":"OK"})") &&
+              hidden.delta(d) == chunk(R"({"content":"OK"})"),
+          "NemoChonk: include_reasoning controls both reasoning fields without filtering the answer");
   }
   {
     ChatResult cut = result("length");
@@ -2880,6 +2890,18 @@ void unsupported_model_unit() {
     return dir;
   };
   auto refused = [&](const std::string& dir) { return unsupported_model(dir); };
+  {
+    const auto nc = folder("nano", R"({"hybrid_layer_pattern":"M-","gdp":{},"residual":{},"max_position_embeddings":4096})");
+    rename((nc + "/config.json").c_str(), (nc + "/params.json").c_str());
+    check(has_model_config(nc) && model_context_limit(nc) == 4096 && refused(nc) == nc + ": NemoChonk needs tekken.json",
+          "NemoChonk: recognize params.json without a config.json and refuse a missing Tekken vocabulary");
+    if (FILE* f = fopen((nc + "/tekken.json").c_str(), "w")) fclose(f);
+    check(refused(nc) == nc + ": expected the Mistral 5 Nano 95B-A7B hybrid text configuration",
+          "NemoChonk: refuse another hybrid layout before looking for weights");
+    unlink((nc + "/params.json").c_str());
+    unlink((nc + "/tekken.json").c_str());
+    rmdir(nc.c_str());
+  }
   // the reporter's config.json (mlx-community/gemma-4-26B-A4B-it-qat-q4_0-mlx-aligned), cut to what is read
   const std::string gemma = refused(folder("gemma4", R"({"architectures": ["Gemma4ForConditionalGeneration"],
       "model_type": "gemma4", "text_config": {"model_type": "gemma4_text", "hidden_size": 2816,
@@ -3922,7 +3944,7 @@ void glm_hy4_parser_unit() {
   for (const char* t : {"<think:opensource>", "</think:opensource>", "<tool_call:opensource>", "</tool_call:opensource>",
                         "<tool_calls:opensource>", "</tool_calls:opensource>", "<arg_key:opensource>",
                         "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>",
-                        "<think>", "</think>", "<tool_call>", "</tool_call>"})
+                        "<think>", "</think>", "<tool_call>", "</tool_call>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"})
     added.push_back({{"id", id++}, {"content", t}, {"special", false}});
   char path[] = "/tmp/api_test_hy4tok.XXXXXX";
   const int fd = mkstemp(path);
@@ -3955,9 +3977,10 @@ void glm_hy4_parser_unit() {
   const auto run = [&](const std::string& text, bool parse_tools, bool ended = true,
                        CallFormat fmt = CallFormat::Hy4) {
     const std::string sfx = fmt == CallFormat::Hy4 ? ":opensource" : "";
-    OutputParser p(tok, tok.find("<think" + sfx + ">"), tok.find("</think" + sfx + ">"),
-                   tok.find("<tool_call" + sfx + ">"), tok.find("</tool_call" + sfx + ">"), false, parse_tools, tools,
-                   false, false, {}, fmt);
+    const bool nc = fmt == CallFormat::NemoChonk;
+    OutputParser p(tok, tok.find(nc ? "[THINK]" : "<think" + sfx + ">"),
+                   tok.find(nc ? "[/THINK]" : "</think" + sfx + ">"), tok.find(nc ? "[TOOL_CALLS]" : "<tool_call" + sfx + ">"),
+                   nc ? -1 : tok.find("</tool_call" + sfx + ">"), false, parse_tools, tools, false, false, {}, fmt);
     Out o;
     const auto add = [&](const ChatDelta& d) {
       o.content += d.content;
@@ -3969,6 +3992,102 @@ void glm_hy4_parser_unit() {
     add(p.finish(ended));
     return o;
   };
+  {
+    const auto nc = run(R"([THINK]Look up.[/THINK][TOOL_CALLS]search[ARGS]{"query": "a"}[TOOL_CALLS]read_file[ARGS]{"path":"b"})",
+                        true, true, CallFormat::NemoChonk);
+    check(nc.content.empty() && nc.reasoning == "Look up." && nc.calls.size() == 2 &&
+              nc.calls[0].name == "search" && nc.calls[0].arguments == R"({"query": "a"})" &&
+              nc.calls[1].name == "read_file" && nc.calls[1].arguments == R"({"path":"b"})",
+          "NemoChonk: next call and EOS close calls without changing arguments");
+    const auto implicit = run(R"([THINK]Check.[THINK] Again.[TOOL_CALLS]search[ARGS]{"query":"a"})",
+                              true, true, CallFormat::NemoChonk);
+    check(implicit.reasoning == "Check. Again." && implicit.content.empty() && implicit.calls.size() == 1 &&
+              implicit.calls[0].name == "search" && implicit.calls[0].arguments == R"({"query":"a"})",
+          "NemoChonk: a call ends reasoning even without [/THINK]");
+    const auto spaced = run("[THINK]\nCheck.\n[/THINK]\nOK", true, true, CallFormat::NemoChonk);
+    check(spaced.reasoning == "\nCheck.\n" && spaced.content == "\nOK",
+          "NemoChonk: preserve whitespace around [/THINK] for the next turn's prompt");
+    const std::string args = R"({"query":"a[THINK]b[/THINK]c","items":[{"text":"\"}[TOOL_CALLS][ARGS][THINK]"}]})";
+    const auto literal = run("[TOOL_CALLS]search[ARGS]" + args +
+                                 "[TOOL_CALLS]read_file[ARGS]{}[THINK]More[/THINK]Done",
+                             true, true, CallFormat::NemoChonk);
+    check(literal.calls.size() == 2 && literal.calls[0].arguments == args && literal.calls[1].name == "read_file" &&
+              literal.calls[1].arguments == "{}" && literal.reasoning == "More" && literal.content == "Done",
+          "NemoChonk: literal controls in JSON survive and real call and reasoning markers resume after the object");
+    const auto tagged = run(R"([TOOL_CALLS]search[CALL_ID]abc123456[ARGS]{"query":"a}b"} done)",
+                            true, true, CallFormat::NemoChonk);
+    const auto mistral_id = [](const std::string& id) {
+      const char* alnum = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+      return id.size() == 9 && id.find_first_not_of(alnum) == std::string::npos;
+    };
+    check(tagged.calls.size() == 1 && tagged.calls[0].name == "search" && tagged.calls[0].id == "abc123456" &&
+              tagged.calls[0].arguments == R"({"query":"a}b"})" && tagged.content == " done" &&
+              nc.calls.size() == 2 && mistral_id(nc.calls[0].id) && mistral_id(nc.calls[1].id) && nc.calls[0].id != nc.calls[1].id,
+          "NemoChonk: preserve a call id or assign a unique one, and keep trailing text outside the arguments");
+    const auto bare = run(R"([TOOL_CALLS][CALL_ID]abc123456 ns.search{"query":"a"})", true, true, CallFormat::NemoChonk);
+    check(bare.calls.size() == 1 && bare.calls[0].name == "ns.search" && bare.calls[0].id == "abc123456" &&
+              bare.calls[0].arguments == R"({"query":"a"})",
+          "NemoChonk: a leading call id and a bare object are valid");
+    const std::string invalid = "[TOOL_CALLS]search![ARGS]{}";
+    const auto malformed = run(invalid, true, true, CallFormat::NemoChonk);
+    check(malformed.calls.empty() && malformed.content == invalid, "NemoChonk: an invalid tool name remains text");
+    const std::string partial = "[TOOL_CALLS]search[ARGS]{}";
+    const auto cut = run(partial, true, false, CallFormat::NemoChonk);
+    check(cut.content == partial && cut.calls.empty(), "NemoChonk: a length limit cannot execute a pending call");
+  }
+  {
+    const int eos = tok.find("</s>");
+    auto table = std::make_shared<TokenTable>(tok, tok.vocab_size(), std::vector<int>{eos}, tok.find("[TOOL_CALLS]"), -1);
+    bool masks_match = true;
+    auto accepts = [&](const GrammarMatcher& m, const std::string& text, bool think = true) {
+      auto state = m.start(think);
+      std::vector<uint32_t> mask(size_t(table->words()));
+      for (int id : tok.encode(text + "</s>")) {
+        m.fill_mask(state, mask.data());
+        const bool allowed = (mask[size_t(id) / 32] >> (id % 32)) & 1;
+        const bool took = m.advance(state, id);
+        if (allowed != took) masks_match = false;
+        if (!took) return false;
+      }
+      return m.accepting(state);
+    };
+    const GrammarMatcher json(json_grammar(J(R"({"const":391})")), table);
+    check(accepts(json, "391") && accepts(json, "[THINK]Check.[/THINK]391") &&
+              !accepts(json, "[THINK]Check.[/THINK]391", false) && !accepts(json, "[THINK]Check.") &&
+              !accepts(json, "[THINK]Check.[/THINK]392") && !accepts(json, "3[THINK][/THINK]91"),
+          "NemoChonk: optional reasoning cannot replace, interrupt or relax a structured answer");
+    auto offered = tools;
+    offered[1]["function"]["strict"] = true;
+    offered[1]["function"]["parameters"]["required"] = ojson::array({"query"});
+    offered[1]["function"]["parameters"]["properties"]["query"]["enum"] = ojson::array({"a"});
+    ojson body{{"messages", ojson::array()}, {"tools", offered}, {"tool_choice", "required"}};
+    const auto matcher = [&] { return GrammarMatcher(chat_request(body, {}, CallFormat::NemoChonk).grammar, table); };
+    const std::string search = R"([TOOL_CALLS]search[ARGS]{"query":"a"})", read = "[TOOL_CALLS]read_file[ARGS]{}";
+    const auto required = matcher();
+    check(accepts(required, "[THINK]Check." + search + read) && !accepts(required, "OK") &&
+              !accepts(required, "[TOOL_CALLS]search[ARGS]{}") && !accepts(required, R"([TOOL_CALLS]search[ARGS]{"query":"b"})"),
+          "NemoChonk: a call can end reasoning and a second call can follow a valid JSON argument object");
+    body["tool_choice"] = J(R"({"type":"function","function":{"name":"search"}})");
+    body["parallel_tool_calls"] = false;
+    const auto named = matcher();
+    check(accepts(named, search, false) && !accepts(named, read) && !accepts(named, search + search),
+          "NemoChonk: a named single call excludes other tools and a second call");
+    body["tool_choice"] = "auto";
+    const auto automatic = matcher();
+    check(accepts(automatic, "[THINK]Check.[/THINK]OK") && accepts(automatic, search) &&
+              !accepts(automatic, "[TOOL_CALLS]search[ARGS]{}"),
+          "NemoChonk: strict auto permits an answer but not a call missing a required argument");
+    check(masks_match, "NemoChonk: reasoning and tool masks match the parser at each token, including EOS");
+    body["tools"][1]["function"]["name"] = "search!";
+    body["tool_choice"] = J(R"({"type":"function","function":{"name":"search!"}})");
+    bool refused = false;
+    try {
+      matcher();
+    } catch (const ApiError& e) {
+      refused = e.status == 400 && e.param == "tools";
+    }
+    check(refused, "NemoChonk: a forced call with a name the parser cannot read is a request error, not raw markup");
+  }
   for (const auto& [label, text, name, args] :
        std::vector<std::tuple<std::string, std::string, std::string, ojson>>{
            {"form A", "<tool_call>write<arg_key><arg_key>content</arg_key><arg_value># Handoff ...\nnext line\n"
@@ -4199,6 +4318,142 @@ void inkling2_plan_unit() {
     unlink((d + "/config.json").c_str());
     rmdir(d.c_str());
   }
+}
+
+void nemochonk_unit() {
+  Checkpoint checkpoint;
+  checkpoint.pos = 93098;
+  check(checkpoint.reusable(93098, 145645) && !checkpoint.reusable(93097, 145645),
+        "prefill: only reuse a completed chunk if every token through its end matches");
+  check(!checkpoint.reusable(93098, 93098), "prefill: recurrent state alone cannot sample a repeated prompt");
+  checkpoint.readout.resize(3072);
+  check(checkpoint.reusable(93098, 93098) && !checkpoint.reusable(93097, 93098) &&
+            !checkpoint.reusable(93097, 93097),
+        "NemoChonk: a saved readout can finish an exact repeat, not an edit or a shorter prompt");
+  checkpoint.pos = -1;
+  check(!checkpoint.reusable(93098, 93098), "NemoChonk: invalidated checkpoints cannot replay an old readout");
+  ResponseStore store;
+  auto body = J(R"({"model":"m","messages":[{"role":"user","content":"Hi"}],"max_tokens":32})");
+  const auto off = [](const ChatRequest& req) { return nemochonk_thinking_level(req) == "none"; };
+  check(off(messages_request(body).chat) &&
+            off(responses_request(J(R"({"model":"m","input":"Hi","reasoning":{"effort":"none"}})"), store).chat),
+        "NemoChonk: Messages default and Responses none disable reasoning");
+  body["thinking"] = {{"type", "disabled"}};
+  check(off(messages_request(body).chat), "NemoChonk: disabled Messages reasoning");
+  body.erase("thinking");
+  body["chat_template_kwargs"] = {{"enable_thinking", false}};
+  check(off(chat_request(body)), "NemoChonk: Chat enable_thinking false disables reasoning");
+  body["reasoning_effort"] = "high";
+  check(off(chat_request(body, {}, CallFormat::NemoChonk)),
+        "NemoChonk: a client's default effort cannot override explicit enable_thinking false");
+  body.erase("chat_template_kwargs");
+  for (const char* effort : {"minimal", "none"}) {
+    body["reasoning_effort"] = effort;
+    check(off(chat_request(body)), std::string("NemoChonk: Chat reasoning off at ") + effort);
+  }
+  body["reasoning_effort"] = "low";
+  check(nemochonk_thinking_level(chat_request(body)) == "low", "NemoChonk: low still allows reasoning");
+  body["thinking_control"] = {{"hard_cap", 0}};
+  check(off(chat_request(body)), "NemoChonk: hard cap zero overrides an explicit low effort");
+  size_t base_bytes = 0;
+  const auto closed = render_nemochonk_chat(chat_request(body), true, &base_bytes);
+  check(closed == R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK])",
+        "NemoChonk: prefill a closed thinking block only when generating with thinking off");
+  check(closed.substr(0, base_bytes) == render_nemochonk_chat(chat_request(body)),
+        "NemoChonk: the reusable turn ends before the two thinking-off controls");
+  ChatRequest r;
+  r.messages = ojson::array({{{"role", "system"}, {"content", "Be concise."}},
+                             {{"role", "user"}, {"content", "Two plus two?"}},
+                             {{"role", "assistant"}, {"reasoning_content", "Add."}, {"content", "4"}},
+                             {{"role", "user"}, {"content", "And three?"}}});
+  r.effort = "minimal";
+  check(render_nemochonk_chat(r) ==
+            "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}"
+            "[/MODEL_SETTINGS][INST]Two plus two?[/INST][THINK]Add.[/THINK]4</s>[INST]And three?[/INST]",
+        "NemoChonk: Tekken v15 settings precede instructions and only completed turns have EOS");
+  r.messages = ojson::parse(R"([{"role":"system","content":null},{"role":"user","content":"Hi"}])");
+  r.template_kwargs["enable_thinking"] = nullptr;
+  r.effort.clear();
+  check(render_nemochonk_chat(r) ==
+            R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST])",
+        "NemoChonk: null system content and an unset thinking flag use the default effort");
+  r.tools = ojson::parse(R"([{"type":"function","function":{"name":"weather"}}])");
+  r.messages = ojson::parse(R"([
+    {"role":"user","content":[{"type":"text","text":"Weather in "},{"type":"text","text":"Paris?"}]},
+    {"role":"assistant","reasoning":"Lookup.","tool_calls":[{"function":{"name":"weather","arguments":{"city":"Paris"}}}]},
+    {"role":"tool","content":"sunny"}])");
+  r.effort = "max";
+  check(render_nemochonk_chat(r) ==
+            R"(<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "weather"}}][/AVAILABLE_TOOLS])"
+            R"([MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST])"
+            R"([THINK]Lookup.[/THINK][TOOL_CALLS]weather[ARGS]{"city": "Paris"}</s>[TOOL_RESULTS]sunny[/TOOL_RESULTS])",
+        "NemoChonk: Tekken v15 tool JSON spacing, content parts, and reasoning survive a tool round trip");
+  r.messages.back()["content"] = "ensoleillé";
+  const auto headerless = render_nemochonk_chat(r, true, &base_bytes);
+  check(base_bytes == headerless.size() && headerless == render_nemochonk_chat(r),
+        "NemoChonk: the headerless turn includes every byte of a UTF-8 tool result");
+  r.tools.clear();
+  r.messages = ojson::parse(R"([{"role":"system","content":[]},
+    {"role":"user","content":[{"type":"text","text":null},"Hi"]},
+    {"role":"tool","content":[{"value":42}]}])");
+  check(render_nemochonk_chat(r) ==
+            R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]Hi[/INST][TOOL_RESULTS]{"value": 42}[/TOOL_RESULTS])",
+        "NemoChonk: omit empty system parts and null text without dropping structured tool results");
+
+  r = chat_request(J(R"({"model":"m","messages":[{"role":"user","content":[
+    {"type":"text","text":"Compare "},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+    {"type":"text","text":" to "},{"type":"image_url","image_url":"https://example.com/b.png"},
+    {"type":"text","text":"."}]}]})"), {}, CallFormat::NemoChonk);
+  r.think_cap = 0;
+  try {
+    const auto rendered = render_nemochonk_chat(r, true, &base_bytes);
+    check(rendered == R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Compare [IMG] to [IMG].[/INST][THINK][/THINK])" &&
+              rendered.substr(0, base_bytes) == render_nemochonk_chat(r),
+          "NemoChonk: keep one placeholder per image in part order, before the thinking controls");
+    r.messages = J(R"([{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+      {"role":"assistant","content":"Next."},{"role":"tool","content":[{"type":"text","text":"Result: "},
+      {"type":"image","source":{"type":"base64","media_type":"image/png","data":"BBBB"}}]}])");
+    r.think_cap = -1;
+    const auto tools = render_nemochonk_chat(r, true, &base_bytes);
+    check(tools.ends_with("[INST][IMG][/INST]Next.</s>[TOOL_RESULTS]Result: [IMG][/TOOL_RESULTS]") &&
+              base_bytes == tools.size() && vision::image_sources(r.messages).size() == 2,
+          "NemoChonk: an image-only turn and a tool image match the source order without serializing image data");
+  } catch (const std::exception& ex) {
+    check(false, "NemoChonk: render an image prompt", ex.what());
+  }
+
+  bool rejected = false;
+  try {
+    render_nemochonk_chat(r, true, nullptr, false);
+  } catch (const vision::Error&) {
+    rejected = true;
+  }
+  check(rejected, "NemoChonk: reject image parts if the checkpoint has no compatible encoder");
+
+  r.messages = J(R"([{"role":"user","content":["Explain image and video formats.",{"type":"text","text":" Please."}]}])");
+  check(vision::image_sources(r.messages, true).empty() &&
+            render_nemochonk_chat(r).ends_with("[INST]Explain image and video formats. Please.[/INST]"),
+        "NemoChonk: words in a bare string part are text, not image or video inputs");
+
+  // Pixtral includes the row marks in its embeddings. Only [IMG] is expanded, including at a headerless boundary.
+  vision::Prepared a, b;
+  a.grid_h = 2;
+  a.grid_w = 3;
+  a.tokens = a.grid_h * a.grid_w;
+  b = a;
+  b.digest[0] = 1;
+  int end = 5;
+  const auto mm = vision::expand({3, 10, 1234, 10, 4}, 10, {a, b}, &end);
+  check(end == 15 && mm.ids.size() == 15 && mm.spans.size() == 2 && mm.spans[0].pos == 1 &&
+            mm.spans[1].pos == 8 && mm.ids[7] == 1234 && mm.ids.back() == 4 &&
+            std::count(mm.ids.begin(), mm.ids.end(), 10) == 12,
+        "NemoChonk: both grids include their mark column without extra wrapper tokens");
+  const auto changed = vision::expand({3, 10, 1234, 10, 4}, 10, {a, a});
+  const std::vector<int> partial(mm.keys.begin(), mm.keys.begin() + 10);
+  check(vision::common_prefix(partial, mm.spans, mm.digests, mm) == 10 &&
+            vision::common_prefix(partial, mm.spans, mm.digests, changed) == 8 &&
+            vision::common_prefix(mm.keys, mm.spans, changed.digests, mm) == 8,
+        "NemoChonk: invalidate a changed image even on a partial hit or a row-key collision");
 }
 
 void inkling2_unit() {
@@ -4787,6 +5042,7 @@ int main(int argc, char** argv) {
   prompt_opens_thinking_unit();
   unsupported_model_unit();
   clover_unit();
+  nemochonk_unit();
   inkling2_unit();
   norm_layout_unit();
   chat_request_unit();

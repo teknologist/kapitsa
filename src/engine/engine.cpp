@@ -11,12 +11,14 @@
 #include "model/flint_kv.h"
 #include "model/hy4_flash.h"
 #include "model/inkling2.h"
+#include "model/nemochonk.h"
 #include "model/kv_grow.h"
 #include "model/qwen4_config.h"
 #include "model/token_suppression.h"
 #include "splash/runtime.h"
 #include "util/json_file.h"
 #include "util/log.h"
+#include "vision/pixtral_vit.h"
 
 #include <minja/chat-template.hpp>
 #include <minja/minja.hpp>
@@ -119,9 +121,14 @@ static void ngram_drafts(const int* tok, int P, int k, std::vector<int>& out, in
 // ngram (prompt lookup only) or self
 // Streamed experts (a Qwen3.8-Flash-Next Q2_0 pack, src/model/expert_store.h): the store's work since the last call,
 // for a request's log line ("" when the model streams nothing); `tokens` > 0 adds the bytes read per token
+static q20::ExpertStore* expert_store(Model* m) {
+  if (auto* q4 = dynamic_cast<Qwen4Exp*>(m)) return q4->expert_store();
+  if (auto* nc = dynamic_cast<NemoChonk*>(m)) return nc->expert_store();
+  return nullptr;
+}
+
 static std::string store_note(Model* m, const char* what, int tokens) {
-  auto* q4 = dynamic_cast<Qwen4Exp*>(m);
-  q20::ExpertStore* st = q4 ? q4->expert_store() : nullptr;
+  auto* st = expert_store(m);
   if (!st || st->complete()) return "";
   const q20::StoreStats s = st->stats();
   st->reset_stats();
@@ -289,7 +296,8 @@ std::string validate_token_suppression(const std::string& model_dir, const std::
   if (path.empty()) return "";
   try {
     if (Hy4Flash::is_model(model_dir) || Qwen4Exp::is_model(model_dir) || Dory::is_model(model_dir) ||
-        NemotronH::is_model(model_dir) || Flint::is_model(model_dir) || Clover::is_model(model_dir))
+        NemotronH::is_model(model_dir) || Flint::is_model(model_dir) || Clover::is_model(model_dir) ||
+        NemoChonk::is_model(model_dir))
       return "token suppression: --suppress-tokens currently supports the Qwen35 and Inkling2 backends only";
     const std::string content = read_token_suppression_file(path);
     int vocab_size = 0;
@@ -363,6 +371,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
          opts_.slots == kAutoSlots ? "the default where memory allows"
                                    : "as many as this budget holds with one full conversation, the same drafter and prefill chunk");
   }
+  const bool nemo = NemoChonk::is_model(opts_.model_dir);
   // Hy4-flash runs one request at a time: its streamed experts' store and its passes are single-stream
   if (opts_.slots > 1 && Hy4Flash::is_model(opts_.model_dir))
     throw std::runtime_error("Hy4-flash runs one request at a time: --slots " + std::to_string(opts_.slots) +
@@ -383,7 +392,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
       const int base = opts_.prefill_chunk > 2048 && opts_.prefill_chunk <= prefill_chunk_room(2048)
                            ? 2048  // only its tail room: the 2048-row chunk still fits
                            : opts_.prefill_chunk;
-      if (base < 2048)
+      if (base < 2048 && !nemo)
         logi("memory: %d-row prefill chunks (2048 would leave less than one %d-token conversation in the %.1f GB budget)",
              base, opts_.context, budget_ / 1e9);
       else if (base > 2048)  // the single-slot 35B's wide chunk (auto_prefill_chunk): chosen for speed, memory permitting
@@ -416,7 +425,22 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
       defaults_.top_k = omitted_top_k(gc.contains("top_k") && gc["top_k"].is_number() ? gc["top_k"].get<int>() : 0);
     }
   };
-  if (Hy4Flash::is_model(opts_.model_dir)) {
+  if (nemo) {
+    tok_.load_tekken(opts_.model_dir + "/tekken.json");
+    if (tok_.vocab_size() != 262144 || tok_.find("<s>") != 1 || tok_.find("</s>") != 2 ||
+        tok_.find("[INST]") != 3 || tok_.find("[/INST]") != 4 || tok_.find("[AVAILABLE_TOOLS]") != 5 ||
+        tok_.find("[/AVAILABLE_TOOLS]") != 6 || tok_.find("[TOOL_RESULTS]") != 7 || tok_.find("[/TOOL_RESULTS]") != 8 ||
+        tok_.find("[TOOL_CALLS]") != 9 || tok_.find("[SYSTEM_PROMPT]") != 17 || tok_.find("[/SYSTEM_PROMPT]") != 18 ||
+        tok_.find("[ARGS]") != 32 || tok_.find("[CALL_ID]") != 33 || tok_.find("[THINK]") != 34 ||
+        tok_.find("[/THINK]") != 35 || tok_.find("[MODEL_SETTINGS]") != 36 || tok_.find("[/MODEL_SETTINGS]") != 37)
+      throw std::runtime_error("NemoChonk: incompatible Tekken vocabulary or control tokens");
+    const auto plan = model_plan(opts_.model_dir, opts_.prefill_chunk);
+    auto m = std::make_unique<NemoChonk>(opts_.model_dir, opts_.prefill_chunk,
+                                         planned_group_world(plan, opts_.slots, opts_.context, budget_));
+    nemochonk_ = m.get();
+    model_ = std::move(m);
+    trimmed_turn_cache_ = true;
+  } else if (Hy4Flash::is_model(opts_.model_dir)) {
     auto m = std::make_unique<Hy4Flash>(opts_.model_dir, opts_.prefill_chunk, budget_);
     q35_ = m.get();
     hy4_ = m.get();
@@ -470,10 +494,17 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     q35_ = m.get();
     model_ = std::move(m);
   }
-  tok_.load(opts_.model_dir + "/tokenizer.json");
+  if (!nemochonk_) tok_.load(opts_.model_dir + "/tokenizer.json");
   model_->set_mem_budget(budget_);
   std::string src;
-  if (ink2_) {
+  if (nemochonk_) {
+    preserve_thinking_default_ = true;
+    reasoning_effort_template_ = true;
+    think_open_ = tok_.find("[THINK]");
+    think_close_ = tok_.find("[/THINK]");
+    tc_open_ = tok_.find("[TOOL_CALLS]");
+    tc_close_ = -1;
+  } else if (ink2_) {
     preserve_thinking_default_ = true;
     reasoning_effort_template_ = true;
     think_open_ = tok_.find("<|content_thinking|>");
@@ -692,6 +723,9 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     if (lili_) s.lseq = lili_->new_seq();
     s.ckpts.push_back({model_->new_checkpoint()});
     s.ckpts.push_back({model_->new_checkpoint()});
+    // The thinking-off prompt ends two tokens after the turn. Keep both positions: a new
+    // answer replaces the controls, but an identical request can skip them altogether.
+    if (nemochonk_) s.ckpts.push_back({model_->new_checkpoint(), false, false, true});
     if (prefix_ckpt_) s.ckpts.push_back({model_->new_checkpoint(), false, true});
     for (size_t i = 0; i < s.ckpts.size(); ++i) {  // (the prefix checkpoint has no drafter snapshot: null)
       if (dfl_) s.dckpts.push_back(s.ckpts[i].prefix ? nullptr : dfl_->new_seq());
@@ -719,14 +753,17 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
        "KV room %.2f GB = %zu tokens (%.0f KB per token), one conversation up to %d of %d tokens",
        used / 1e9, std::max(1, opts_.slots), opts_.slots > 1 ? "slots'" : "slot's", budget_ / 1e9,
        g.recommended_working_set() / 1e9, room / 1e9, room / per, per / 1024.0, context_fit_, opts_.context);
-  // images: the model's vision tower, loaded on the first image that needs encoding (skipped on Inkling-2 Stage 1)
-  if (!ink2_)
-    if (auto enc = vision::open_encoder(opts_.model_dir, opts_.image_max_pixels)) {
+  if (auto enc = ink2_ ? nullptr : vision::open_encoder(opts_.model_dir, opts_.image_max_pixels)) {
     const std::string m0 = enc->image_start(), m1 = enc->image_end();
     const int i0 = m0.empty() ? -2 : tok_.find(m0), i1 = m1.empty() ? -2 : tok_.find(m1);
     if (i0 >= 0) img_pre_ = {i0};
     if (i1 >= 0) img_post_ = {i1};
-    if (i0 == -1 || i1 == -1) {
+    const auto* pixtral = dynamic_cast<const vision::PixtralViT*>(enc.get());
+    if (nemochonk_ && (!pixtral || enc->out_dim() != 3072 || enc->placeholder() != tok_.find("[IMG]") ||
+                       pixtral->config().break_token != tok_.find("[IMG_BREAK]") ||
+                       pixtral->config().end_token != tok_.find("[IMG_END]"))) {
+      logi("images: off (NemoChonk needs a matching Pixtral encoder and Tekken image tokens)");
+    } else if (i0 == -1 || i1 == -1) {
       logi("images: off (the tokenizer lacks the image marks %s %s)", enc->image_start().c_str(), enc->image_end().c_str());
     } else {
       logi("images: %s, %.2f GB loaded on the first image", enc->describe().c_str(), enc->weight_bytes() / 1e9);
@@ -826,9 +863,7 @@ std::string Engine::kflash_source() const {
 std::string Engine::lost() const { return model_ ? model_->lost() : std::string(); }
 
 bool Engine::streams_experts() const {
-  if (!model_) return false;
-  auto* q4 = dynamic_cast<Qwen4Exp*>(model_.get());
-  const q20::ExpertStore* st = q4 ? q4->expert_store() : nullptr;
+  const auto* st = expert_store(model_.get());
   return st && !st->complete();
 }
 
@@ -870,6 +905,22 @@ static size_t engine_ram_bytes() {
   return size_t(m);
 }
 
+static constexpr size_t kStoreKeep = size_t(1) << 29;
+
+StoreFit store_fit(const MemPlan& m, int context) {
+  StoreFit fit{std::min(context, 8192)};
+  if (!m.require_store_minimum) return fit;
+  size_t pin;
+  if (q20::store_pin_bytes(getenv("NI_EXPERT_STORE"), m.store_all, pin)) {
+    fit.short_pin = pin < m.store_least;
+    if (!fit.short_pin) fit.reserve = pin - m.store_least;
+  } else {
+    fit.start_ctx = std::min(context, q20::kAutoKvCtxCap);
+    fit.reserve = kStoreKeep;
+  }
+  return fit;
+}
+
 q20::GroupWorld planned_group_world(const MemPlan& m, int slots, int ctx, size_t budget) {
   // The automatic expert store `kapitsa serve` will pick for a Q2_0 Flash-Next pack (Qwen4Exp::init_store with
   // NI_EXPERT_STORE unset), before any load - the model's budget (flash_next_model_budget) less its GPU memory
@@ -887,7 +938,7 @@ q20::GroupWorld planned_group_world(const MemPlan& m, int slots, int ctx, size_t
   const size_t mb = flash_next_model_budget(m, slots, ctx, budget);
   in.all = m.store_all, in.least = m.store_least;
   in.used = m.weights - std::min(m.weights, m.store_least) + m.mtp + m.activations;
-  in.keep = size_t(1) << 29;
+  in.keep = kStoreKeep;
   in.left = mb > in.used + in.keep ? mb - in.used - in.keep : 0;
   in.ram = engine_ram_bytes(), in.avail = q20::available_memory();
   // The guard also reserves the KV caches this process's conversations allocate out of the same available
@@ -909,7 +960,13 @@ static size_t group_world_charge(const MemPlan& m, int slots, int ctx, size_t bu
   return m.group_slots ? planned_group_world(m, slots, ctx, budget).charge : 0;
 }
 
+bool has_model_config(const std::string& dir) {
+  struct stat st;
+  return stat((dir + "/config.json").c_str(), &st) == 0 || NemoChonk::is_model(dir);
+}
+
 std::string unsupported_model(const std::string& model_dir) {
+  if (NemoChonk::is_model(model_dir)) return NemoChonk::refusal(model_dir);
   // (a missing config.json is refused where the folder is resolved)
   if (!std::ifstream(model_dir + "/config.json")) return "";
   const auto jp = json_file(model_dir + "/config.json");
@@ -987,7 +1044,8 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
     if (const auto it = plans.find(key); it != plans.end()) return it->second;
   }
   if (const std::string why = unsupported_model(model_dir); !why.empty()) throw std::runtime_error(why);
-  const MemPlan p = Inkling2::is_model(model_dir) ? Inkling2::plan(model_dir, prefill_chunk)
+  const MemPlan p = NemoChonk::is_model(model_dir) ? NemoChonk::plan(model_dir, prefill_chunk)
+                    : Inkling2::is_model(model_dir) ? Inkling2::plan(model_dir, prefill_chunk)
                     : Hy4Flash::is_model(model_dir) ? Hy4Flash::plan(model_dir, prefill_chunk)
                     : Dory::is_model(model_dir)     ? Dory::plan(model_dir, prefill_chunk)
                     : Flint::is_model(model_dir)    ? Flint::plan(model_dir, prefill_chunk)
@@ -1000,9 +1058,16 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
 }
 static size_t model_ane_bytes(const std::string& model_dir, const MemPlan& p) {
   if (Dory::is_model(model_dir) || Flint::is_model(model_dir) || Hy4Flash::is_model(model_dir) ||
-      Inkling2::is_model(model_dir))
+      Inkling2::is_model(model_dir) || NemoChonk::is_model(model_dir))
     return 0;
   return NemotronH::is_model(model_dir) ? p.ane : Qwen35::ane_plan(model_dir, p).bytes;
+}
+
+static bool fits_conversation(const std::string& dir, const MemPlan& p, int context, int slots, size_t budget) {
+  const StoreFit fit = store_fit(p, context);
+  if (fit.short_pin) return false;
+  return p.fixed(slots) + model_ane_bytes(dir, p) + p.kv_per_pos * size_t(context) +
+             group_world_charge(p, slots, context, budget) + fit.reserve <= budget;
 }
 
 // The small start: `slots` slots with 256-row prefill buffers and one conversation of `context` tokens. A model that
@@ -1011,12 +1076,7 @@ static size_t model_ane_bytes(const std::string& model_dir, const MemPlan& p) {
 // conversation room (auto_prefill_chunk: 448 rows there) and the largest default context that fits, in 1K steps below
 // 8K (default_context: 8K there). Prefill on the M1 Pro, 4,352 tokens: 11.7 s at 256 rows, 9.5 at 512, 8.0 at 2048.
 static bool fits_small(const std::string& model_dir, int context, int slots, size_t budget) {
-  const MemPlan p = model_plan(model_dir, 256);
-  // + the group-slot reservation the load's store world pays (#628; 0 off a streamed Q2_0 pack, and 0 for one
-  // whose predicted store is complete)
-  return p.fixed(slots) + model_ane_bytes(model_dir, p) + p.kv_per_pos * size_t(context) +
-             group_world_charge(p, slots, context, budget) <=
-         budget;
+  return fits_conversation(model_dir, model_plan(model_dir, 256), context, slots, budget);
 }
 
 // Tail room: a prompt a few rows past a chunk multiple should not pay a whole extra chunk of weight streaming for
@@ -1045,6 +1105,11 @@ int prefill_chunk_rows(int chunk, int64_t p, int64_t n, bool even) {
 }
 
 static int auto_chunk(const std::string& model_dir, int context, int slots, size_t budget, bool q20_wide) {
+  if (NemoChonk::is_model(model_dir)) {
+    for (int c = NemoChonk::max_chunk(); c > NemoChonk::kSmallTile; c /= 2)
+      if (fits_conversation(model_dir, model_plan(model_dir, c), context, std::max(1, slots), budget)) return c;
+    return NemoChonk::kSmallTile;
+  }
   // 1024-row buffers need ~45% less than 2048-row ones (35B: 0.75 -> 0.38 GB, 27B: 0.94 -> 0.52) for a few % of
   // prefill speed
   if (NemotronH::is_model(model_dir))
@@ -1145,8 +1210,8 @@ LoadPlan plan_load(const std::string& model_dir, const std::string& dflash, bool
   const bool clover = Clover::is_model(model_dir);
   if (clover && Clover::decode_mode() != "auto" && Clover::decode_mode() != "dflash") lp.dflash_off = true;
   if (Dory::is_model(model_dir) || Flint::is_model(model_dir) || Hy4Flash::is_model(model_dir) ||
-      Inkling2::is_model(model_dir)) {
-    lp.dflash_off = true;  // no block drafter for Dory, Flint, Hy4-flash or Inkling-2
+      Inkling2::is_model(model_dir) || NemoChonk::is_model(model_dir)) {
+    lp.dflash_off = true;
   } else if (NemotronH::is_model(model_dir)) {
     // the block drafter (LiLiCorr, DSpark) in the model's dflash/ folder (auto), or the one named
     if (!lp.dflash_off) {
@@ -1287,14 +1352,16 @@ std::string drafter_line(const DrafterUse& u) {
 StartNeed start_need(const std::string& model_dir, const LoadPlan& lp, int prefill_chunk, int context, int slots,
                      size_t budget) {
   slots = std::max(1, slots);
-  const int min_ctx = std::min(context, 8192);
   const MemPlan mp = model_plan(model_dir, prefill_chunk);
+  const StoreFit fit = store_fit(mp, context);
+  if (fit.short_pin) throw std::runtime_error(StoreFit::kShortPin);
+  const int min_ctx = fit.start_ctx;
   // the group-slot reservation the store world pays (#628): a streamed Q2_0 pack whose predicted store stays
   // incomplete allocates it (init_store), so the start gate carries it; a complete store never groups and
   // never pays - 0 here, and the default-context ladder keeps its full rungs. 0 for every other model.
   const size_t gcharge = group_world_charge(mp, slots, context, budget);
   StartNeed n;
-  n.bytes = mp.fixed(slots) + gcharge + lp.dflash_bytes + mp.kv_per_pos * size_t(min_ctx);
+  n.bytes = mp.fixed(slots) + gcharge + lp.dflash_bytes + fit.reserve + mp.kv_per_pos * size_t(min_ctx);
   n.weights = mp.weights;
   n.formats = mp.formats;
   char b[400];
@@ -1304,6 +1371,7 @@ StartNeed start_need(const std::string& model_dir, const LoadPlan& lp, int prefi
            slots, slots > 1 ? "s" : "", mp.weights / 1e9, mp.mtp / 1e9, lp.dflash_bytes / 1e9, prefill_chunk,
            (mp.activations + gcharge) / 1e9, slots * mp.slot_state / 1e9, min_ctx, mp.kv_per_pos * min_ctx / 1e9);
   n.parts = b;
+  if (fit.reserve) n.parts += " plus " + std::to_string(fit.reserve) + " bytes of expert store reserve";
   return n;
 }
 
@@ -1324,7 +1392,7 @@ int auto_slots(const std::string& model_dir, const EngineOptions& opt, size_t bu
   if (Hy4Flash::is_model(model_dir)) return 1;
   try {
     // two slots that cannot even start where one can (fits_small): one
-    const int start = std::min(opt.context, 8192);
+    const int start = store_fit(model_plan(model_dir, 256), opt.context).start_ctx;
     if (!fits_small(model_dir, start, 2, budget) && fits_small(model_dir, start, 1, budget)) return 1;
     const bool spec_off = opt.spec_depth == 0;
     const LoadPlan two = plan_load(model_dir, opt.dflash, spec_off, opt.context, 2, budget, opt.prefill_chunk);
@@ -1361,17 +1429,13 @@ bool conversation_fits(const std::string& model_dir, int context, int slots, siz
   // start_need is the hard startup gate (charge(tmax_) with min(context, 8192) KV); the full context's KV
   // grows lazily into the store's headroom, never stolen from the group slots (flash_next_model_budget
   // funds KV first).
-  return p.fixed(std::max(1, slots)) + model_ane_bytes(model_dir, p) + p.kv_per_pos * size_t(context) +
-             group_world_charge(p, std::max(1, slots), context, budget) <=
-         budget;
+  return fits_conversation(model_dir, p, context, std::max(1, slots), budget);
 }
 
 bool small_start_fits(const std::string& model_dir, int context, int slots, size_t budget) {
   if (slots > 1) return false;
   const MemPlan p = model_plan(model_dir, auto_prefill_chunk(model_dir, context, 1, budget));
-  return p.fixed(1) + model_ane_bytes(model_dir, p) + p.kv_per_pos * size_t(context) +
-             group_world_charge(p, 1, context, budget) <=
-         budget;
+  return fits_conversation(model_dir, p, context, 1, budget);
 }
 
 int parse_context(const std::string& s, std::string* why) {
@@ -1390,7 +1454,7 @@ int parse_context(const std::string& s, std::string* why) {
 }
 
 int model_context_limit(const std::string& model_dir) {
-  const auto jp = json_file(model_dir + "/config.json");
+  const auto jp = json_file(model_dir + (NemoChonk::is_model(model_dir) ? "/params.json" : "/config.json"));
   const nlohmann::json& j = *jp;
   if (!j.is_object()) return 0;
   // the language model's config where it has one of its own (the Qwen3.5 family: text_config; Bolt: llm_config)
@@ -2553,15 +2617,16 @@ struct Ink2Effort {
   std::string value;
 };
 
+static std::string trim_effort(const std::string& s) {
+  const size_t a = s.find_first_not_of(" \n\r\t");
+  if (a == std::string::npos) return {};
+  return s.substr(a, s.find_last_not_of(" \n\r\t") - a + 1);
+}
+
 Ink2Effort resolve_inkling2_effort(const ChatRequest& r) {
   static const std::unordered_map<std::string, std::string> effort_map = {
       {"none", "0"},     {"minimal", "0.1"}, {"low", "0.2"},  {"medium", "0.7"},
       {"high", "0.9"},   {"xhigh", "0.99"},  {"max", "0.99"},
-  };
-  auto trim_ws = [](std::string s) {
-    const size_t a = s.find_first_not_of(" \n\r\t");
-    if (a == std::string::npos) return std::string();
-    return s.substr(a, s.find_last_not_of(" \n\r\t") - a + 1);
   };
   auto apply_num = [&](double num) -> Ink2Effort {
     if (num < 0.0 || num > 0.99) throw std::runtime_error("reasoning_effort must be in [0.0, 0.99]");
@@ -2569,7 +2634,7 @@ Ink2Effort resolve_inkling2_effort(const ChatRequest& r) {
     return {val, val};
   };
   auto apply_str = [&](const std::string& raw) -> Ink2Effort {
-    const std::string key = trim_ws(raw);
+    const std::string key = trim_effort(raw);
     auto it = effort_map.find(key);
     if (it == effort_map.end()) throw std::runtime_error("Unknown reasoning_effort: " + raw);
     return {key, it->second};
@@ -2743,6 +2808,7 @@ std::string render_inkling2_chat(const ChatRequest& r, bool images) {
 
 std::string Engine::render(const ChatRequest& r, bool add_generation_prompt) const {
   const bool images = vision_ != nullptr;  // image parts render as the model's placeholder, else as a note
+  if (nemochonk_) return render_nemochonk_chat(r, add_generation_prompt, nullptr, images);
   if (ink2_) return render_inkling2_chat(r, images);
   // Nemotron Nano 9B v2's template: the request's enable_thinking (every API's switch) as its "/think" / "/no_think"
   if (think_flags_ && r.template_kwargs.contains("enable_thinking"))
@@ -2853,6 +2919,93 @@ static ojson flatten_content(const ojson& messages) {
   return out;
 }
 
+std::string nemochonk_thinking_level(const ChatRequest& r) {
+  const auto& kw = r.template_kwargs;
+  std::string effort = trim_effort(kw.contains("reasoning_effort") && kw["reasoning_effort"].is_string()
+                                       ? kw["reasoning_effort"].get<std::string>() : r.effort);
+  for (auto& ch : effort) ch = char(tolower(static_cast<unsigned char>(ch)));
+  const auto enabled = kw.find("enable_thinking");
+  const bool off = enabled != kw.end() && enabled->is_boolean() && !enabled->get<bool>();
+  if (r.think_cap == 0 || off || effort == "none" || effort == "off" || effort == "minimal" ||
+      (effort.empty() && r.thinking_budget == 0)) return "none";
+  if (effort == "low") return "low";
+  return effort == "xhigh" || effort == "max" || effort == "maximum" || effort == "ultra" ? "max" : "high";
+}
+
+std::string render_nemochonk_chat(const ChatRequest& r, bool add_generation_prompt, size_t* base_bytes, bool images) {
+  int dropped = 0;
+  auto messages = images ? vision::without_image_data(r.messages) : without_images(r.messages, &dropped);
+  if (dropped) throw vision::Error("NemoChonk image input requires a compatible Pixtral encoder");
+  auto field = [](const ojson& obj, const char* key) {
+    const auto it = obj.find(key);
+    return it != obj.end() && it->is_string() ? it->get<std::string>() : "";
+  };
+  for (auto& m : messages) {
+    if (!m.contains("content") || m["content"].is_null() || m["content"].is_string()) continue;
+    auto& content = m["content"];
+    const auto role = role_of(m);
+    if (!content.is_array()) {
+      if (role == "tool") content = minja::Value(content).dump(-1, true);
+      continue;
+    }
+    std::string text;
+    for (const auto& part : content) {
+      if (part.is_string()) text += part.get<std::string>();
+      else if (field(part, "type") == "text") text += field(part, "text");
+      else if (field(part, "type") == "image_url") {
+        if (!part.contains("image_url")) throw vision::Error("an image_url part needs an image_url");
+        text += "[IMG]";  // Pixtral supplies the entire grid, including [IMG_BREAK] and [IMG_END].
+      } else if (role == "assistant" && field(part, "type") == "thinking")
+        text += "[THINK]" + field(part, "thinking") + "[/THINK]";
+      else if (role == "tool") text += minja::Value(part).dump(-1, true);
+    }
+    if (!text.empty() || (role != "system" && role != "developer")) content = text;
+  }
+  std::string out = "<s>", system;
+  bool has_system = false;
+  size_t i = 0;
+  for (; i < messages.size(); ++i) {
+    const auto& m = messages[i];
+    if (role_of(m) != "system" && role_of(m) != "developer") break;
+    if (!m.contains("content") || !m["content"].is_string()) continue;
+    if (has_system) system += "\n\n";
+    system += m["content"].get<std::string>();
+    has_system = true;
+  }
+  if (has_system) out += "[SYSTEM_PROMPT]" + system + "[/SYSTEM_PROMPT]";
+  if (!r.tools.empty()) out += "[AVAILABLE_TOOLS]" + minja::Value(r.tools).dump(-1, true) + "[/AVAILABLE_TOOLS]";
+  const std::string level = nemochonk_thinking_level(r);
+  out += "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + (level == "none" ? "low" : level) + "\"}[/MODEL_SETTINGS]";
+  for (; i < messages.size(); ++i) {
+    const auto& m = messages[i];
+    const auto role = role_of(m);
+    const std::string text = field(m, "content");
+    if (role == "user") out += "[INST]" + text + "[/INST]";
+    else if (role == "system" || role == "developer") out += "[SYSTEM_PROMPT]" + text + "[/SYSTEM_PROMPT]";
+    else if (role == "tool") out += "[TOOL_RESULTS]" + text + "[/TOOL_RESULTS]";
+    else if (role == "assistant") {
+      for (const char* key : {"reasoning_content", "reasoning"}) {
+        if (!m.contains(key) || !m[key].is_string() || m[key].get_ref<const std::string&>().empty()) continue;
+        out += "[THINK]" + m[key].get<std::string>() + "[/THINK]";
+        break;
+      }
+      out += text;
+      if (m.contains("tool_calls"))
+        for (const auto& call : m["tool_calls"]) {
+          const auto& fn = call.contains("function") ? call.at("function") : call;
+          const auto args = fn.value("arguments", ojson::object());
+          out += "[TOOL_CALLS]" + fn.at("name").get<std::string>() + "[ARGS]" +
+                 (args.is_string() ? args.get<std::string>() : minja::Value(args).dump(-1, true));
+        }
+      out += "</s>";
+    } else throw std::runtime_error("Unknown message role: " + role);
+  }
+  if (base_bytes) *base_bytes = out.size();
+  // Masking [THINK] alone can make Tekken put reasoning after [TOOL_CALLS] instead.
+  if (add_generation_prompt && level == "none") out += "[THINK][/THINK]";
+  return out;
+}
+
 std::string render_chat(const minja::chat_template& tmpl, const ChatRequest& r, bool add_generation_prompt,
                         bool images, bool native) {
   minja::chat_template_inputs in;
@@ -2918,11 +3071,11 @@ std::string render_chat(const minja::chat_template& tmpl, const ChatRequest& r, 
 }
 
 // The request's images, prepared (fetched, decoded, resized; data: URLs remembered by content), for a model with an
-// image encoder (without one, render() turns image parts into a note). Throws vision::Error (video parts too).
+// image encoder. Throws vision::Error (video parts too).
 static std::vector<vision::Prepared> request_images(vision::Vision* vis, std::vector<vision::Source>* src,
-                                                   const ojson& messages) {
+                                                   const ojson& messages, bool string_parts_are_text) {
   if (!vis) return {};
-  *src = vision::image_sources(messages);
+  *src = vision::image_sources(messages, string_parts_are_text);
   return src->empty() ? std::vector<vision::Prepared>() : vis->prepare(*src);
 }
 
@@ -2935,7 +3088,7 @@ int Engine::count_tokens(const ChatRequest& r_in) const {
   ChatRequest r = r_in;
   default_template_kwargs(r);
   std::vector<vision::Source> src;
-  const std::vector<vision::Prepared> images = request_images(vision_.get(), &src, r.messages);
+  const auto images = request_images(vision_.get(), &src, r.messages, nemochonk_ != nullptr);
   const std::vector<int> ids = tok_.encode(render(r, true));
   if (images.empty()) return int(ids.size());
   return int(expand_images(ids, images).ids.size());  // the images' rows
@@ -2993,7 +3146,7 @@ Engine::Slot* Engine::pick_slot(const std::vector<int>& prompt, uint64_t arrival
     if (l == s.tokens.size() && l < prompt.size()) return int(l);
     int u = 0;
     for (auto& c : s.ckpts)
-      if (!c.prefix && c.pos > u && c.pos <= int(l) && c.pos < int(prompt.size())) u = c.pos;
+      if (!c.prefix && c.pos > u && c.reusable(l, int(prompt.size()))) u = c.pos;
     return u;
   };
   // A shared system prompt's checkpoint is no reason to take a slot from its conversation (the main agent's, while a
@@ -3005,10 +3158,13 @@ Engine::Slot* Engine::pick_slot(const std::vector<int>& prompt, uint64_t arrival
     return 0;
   };
   auto has_prefix = [&](const Slot& s) { return prefix_pos(s) > 0; };
+  // NemoChonk admits prompts up to context - 2. Keep comparing caches in the last 64 rows too.
+  const int min_context = int(prompt.size()) + (nemochonk_ ? 2 : 64);
+  auto eligible = [&](const Slot& s) { return !s.busy && min_context <= s.seq->limit; };
   Slot* best = nullptr;
   int best_lcp = 0;
   for (auto& s : slots_) {
-    if (s.busy || int(prompt.size()) + 64 > s.seq->limit) continue;
+    if (!eligible(s)) continue;
     int u = usable(s);
     if (!best || u > best_lcp) {
       best = &s;
@@ -3020,8 +3176,10 @@ Engine::Slot* Engine::pick_slot(const std::vector<int>& prompt, uint64_t arrival
       if (!s.busy) return &s;
     return nullptr;
   }
-  // Keep a slot when the request extends all of its live rows, even when that exact prefix is shorter than 64 rows.
-  if (should_allocate_new_conversation(size_t(best_lcp), best->tokens.size(), prompt.size())) {
+  // A short NemoChonk turn can match a complete prompt or continue it with a rewritten answer.
+  // usable() excludes shared system checkpoints. Do not evict another conversation for either case.
+  const bool continues_turn = nemochonk_ && best_lcp > 0;
+  if (!continues_turn && should_allocate_new_conversation(size_t(best_lcp), best->tokens.size(), prompt.size())) {
     // Nothing worth reusing: a new conversation. It takes an empty slot, else one holding a one-off
     // (a conversation never continued, like an agent's title or commit-message request), and only
     // then a continued conversation; least recently used first within each. So one-offs never evict
@@ -3040,7 +3198,7 @@ Engine::Slot* Engine::pick_slot(const std::vector<int>& prompt, uint64_t arrival
     };
     std::vector<NewConversationSlot> view;
     for (const Slot& s : slots_) {
-      const bool ok = !s.busy && int(prompt.size()) + 64 <= s.seq->limit;
+      const bool ok = eligible(s);
       view.push_back({ok, ok ? rank(s) : 0, s.key, ok && has_prefix(s), s.last_used});
     }
     if (int i = pick_new_conversation_slot(view, key, by_key); i >= 0) {
@@ -3058,8 +3216,7 @@ Engine::Slot* Engine::pick_slot(const std::vector<int>& prompt, uint64_t arrival
         const int need = std::min(slots_[size_t(i)].seq->limit, int(prompt.size()) + 32);
         std::vector<KvCacheSlot> kv;
         for (const Slot& s : slots_)
-          kv.push_back({!s.busy, s.seq->cap, !s.busy && int(prompt.size()) + 64 <= s.seq->limit ? prefix_pos(s) : 0,
-                        s.last_used});
+          kv.push_back({!s.busy, s.seq->cap, eligible(s) ? prefix_pos(s) : 0, s.last_used});
         // (reserve() grows a cache in 256-row steps at least)
         if (const int x = evicted_prefix_slot(kv, i, budget_ > used ? long((budget_ - used) / per) : 0,
                                               (need + 255) / 256 * 256);
@@ -3133,7 +3290,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   std::vector<vision::Prepared> images;
   const double t_img = now_ms();
   try {
-    images = request_images(vision_.get(), &img_src, r.messages);
+    images = request_images(vision_.get(), &img_src, r.messages, nemochonk_ != nullptr);
   } catch (const std::exception& ex) {  // vision::Error: the client's to fix; anything else: say what it was
     ChatResult res;
     res.finish_reason = "error";
@@ -3147,11 +3304,19 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   ChatResult res;
   Gpu& g = Gpu::get();
   std::string text, base;
+  size_t base_bytes = std::string::npos;
   try {
-    text = render(r, true);
-    base = render(r, false);
+    if (nemochonk_) {
+      // The native renderer knows where its optional thinking controls start. Do not render the history twice.
+      text = render_nemochonk_chat(r, true, &base_bytes, vision_ != nullptr);
+    } else {
+      text = render(r, true);
+      base = render(r, false);
+      if (text.starts_with(base)) base_bytes = base.size();
+    }
   } catch (const std::exception& ex) {
     res.finish_reason = "error";
+    res.invalid_request = dynamic_cast<const vision::Error*>(&ex) != nullptr;
     res.error = std::string("chat template: ") + ex.what();
     return res;
   }
@@ -3160,13 +3325,15 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // The generation prompt starts with an added token (<|im_start|>), so the boundary falls out of
   // the one encode; otherwise the conversation is encoded separately and compared.
   int boundary = -1;
-  const bool prefix_ok = text.compare(0, base.size(), base) == 0;
-  std::vector<int> prompt = tok_.encode(text, prefix_ok ? base.size() : std::string::npos, &boundary);
-  if (boundary < 0 && prefix_ok) {
+  std::vector<int> prompt = tok_.encode(text, base_bytes, &boundary);
+  if (boundary < 0 && base_bytes < text.size()) {
+    if (nemochonk_) base.assign(text, 0, base_bytes);
     std::vector<int> bt = tok_.encode(base);
     if (bt.size() < prompt.size() && std::equal(bt.begin(), bt.end(), prompt.begin())) boundary = int(bt.size());
   }
   if (boundary >= int(prompt.size())) boundary = -1;
+  // With reasoning on, Tekken generates directly after [/INST] or [/TOOL_RESULTS], without an assistant header.
+  if (nemochonk_ && text.size() == base_bytes) boundary = int(prompt.size());
   // images: each placeholder becomes the image's rows; prefix reuse compares keys that tell images apart by content
   vision::Prompt mm;
   const vision::Prompt* mmp = nullptr;
@@ -3189,7 +3356,11 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // rows in and a strict prefix of the prompt. A new question after the same system prompt and tools (a subagent's
   // task, an agent's next conversation) then reuses the block however early it diverges.
   int pbound = -1;
-  if (prefix_ckpt_ && images.empty()) {
+  if (prefix_ckpt_ && nemochonk_) {
+    // The loader checks that [INST] is added token 3. Its index is the length of the system block.
+    const int first = int(std::find(prompt.begin(), prompt.end(), 3) - prompt.begin());
+    if (first >= 64 && first < n && (boundary < 0 || first < boundary)) pbound = first;
+  } else if (prefix_ckpt_ && images.empty()) {
     size_t off = text.find(ink2_ ? "<|message_user|>" : flint_ ? "<|user|>" : "<|im_start|>user");
     if (off == std::string::npos && nh_) off = text.find("<SPECIAL_11>User");
     if (off != std::string::npos && off > 0) {
@@ -3216,7 +3387,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   std::unique_ptr<GrammarMatcher> gm;
   if (r.grammar) {
     std::string why;
-    if (grammar_calls(*r.grammar) && (tc_open_ < 0 || tc_close_ < 0))
+    if (grammar_calls(*r.grammar) && (tc_open_ < 0 || (tc_close_ < 0 && !nemochonk_)))
       why = "this model has no <tool_call> / </tool_call> tokens: its replies cannot be held to tool calls";
     else if (grammar_calls(*r.grammar) && ink2_)
       why = "Inkling-2 writes its tool calls in its own JSON markup, which the tool-call grammar does not hold yet: "
@@ -3376,12 +3547,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
                                                                    model_->kv_bytes_per_pos()));
   };
   if (mmp) {
-    int from = 0;
-    if (disk_hit) from = disk_hit.pos;  // (the images before it come with the state read from the SSD)
-    else if (common == slot.tokens.size() && int(common) < n) from = int(common);
-    else
-      for (auto& c : slot.ckpts)
-        if (c.pos > 0 && c.pos <= int(common) && c.pos < n) from = std::max(from, c.pos);
+    // A cached readout can finish an exact repeat without loading the tower or its embeddings.
+    const int from = disk_hit ? disk_hit.pos : reuse_start(slot, common, n);
     try {
       image_runs(from);
     } catch (const vision::Error& ex) {
@@ -3400,9 +3567,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   const int kv_min = std::min(s.limit, n + 32), kv_want = std::min(s.limit, n + std::clamp(r.max_tokens, 0, 1024) + 32);
   auto fit_kv = [&] { return model_->reserve(s, kv_want) || model_->reserve(s, kv_min); };
   bool kv_ok = fit_kv();
-  bool reuses = common > 0 && common == slot.tokens.size() && int(common) < n;
-  for (auto& c : slot.ckpts) reuses = reuses || (c.pos > 0 && c.pos <= int(common) && c.pos < n);
-  if (!kv_ok && !reuses && s.cap > 0) {
+  if (!kv_ok && s.cap > 0 && reuse_start(slot, common, n) == 0) {
     drop_slot(slot);
     kv_ok = fit_kv();
   }
@@ -3435,6 +3600,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     disk_ms = now_ms() - t_disk;
   }
   int start = 0;
+  const TurnCheckpoint* repeat = nullptr;
   auto e = g.begin();
   if (common > 0 && common == slot.tokens.size() && int(common) < n) {
     start = int(common);  // live state continues (an empty slot has none: it may copy a prefix checkpoint below)
@@ -3444,16 +3610,16 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   } else {
     const TurnCheckpoint* best = nullptr;
     for (auto& c : slot.ckpts)
-      if (c.pos > 0 && c.pos <= int(common) && c.pos < n && (!best || c.pos > best->pos)) best = &c;
+      if (c.reusable(common, n) && (!best || c.pos > best->pos)) best = &c;
     // A prefix checkpoint another idle slot holds beyond what this slot can restore: its attention cache rows
     // [0, pos) are copied here and its recurrent state restored, then saved as this slot's own prefix checkpoint
     // (a new conversation takes an empty slot, but the shared system prompt need not be read again).
     TurnCheckpoint* donor_ck = nullptr;
     Slot* donor = nullptr;
-    if (prefix_ckpt_ && prefix_copy_ && !mmp)
+    if (prefix_ckpt_ && prefix_copy_ && (!mmp || nemochonk_))
       for (auto& o : slots_) {
         if (&o == &slot || o.busy || o.seq->cap == 0) continue;
-        const size_t l = common_rows(o, keys, nullptr);
+        const size_t l = common_rows(o, keys, mmp);
         for (auto& c : o.ckpts)
           if (c.prefix && c.pos >= 64 && c.pos <= int(l) && c.pos < n && c.pos <= o.seq->cap && c.pos <= s.cap &&
               c.pos > (best ? best->pos : 0) && (!donor_ck || c.pos > donor_ck->pos))
@@ -3475,6 +3641,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     } else if (best) {
       model_->restore(*e, s, *best);
       start = best->pos;
+      if (start == n) repeat = best;
       // the drafter ring as it was at that checkpoint (the live ring may have overwritten its window since); the
       // prefix checkpoint has none: the ring starts empty (rewind below marks [0, start) unusable)
       if (dfl_ && best->prefix) DFlash2::reset(*slot.dseq);
@@ -3501,6 +3668,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   }
   for (auto& c : slot.ckpts)
     if (c.pos > start) c.pos = -1;
+  if (nemochonk_ && int(common) - start >= model_->prefill_chunk())
+    logi("checkpoints: slot %d matched %zu of %d tokens, recurrent state available through %d",
+         int(&slot - slots_.data()), common, n, start);
   res.cached_tokens = start;
   res.cached_from_disk = from_disk && start > 0;
   res.cached_disk_bytes = res.cached_from_disk ? slot.disk_read_bytes : 0;
@@ -3559,7 +3729,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   GrammarState gst;
   bool g_on = false;
   if (gm) {
-    gst = gm->start();
+    gst = gm->start(nemochonk_ && res.thinking_level != "none");
     g_on = !think;
     if (!s.mask) {
       s.mask_words = gm->table()->words();
@@ -3579,10 +3749,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     }
   } mask_off{s};
   // Thinking budget (src/engine/think_control.h): a hard cap on the first reasoning block, forced through the same row
-  // masks as structured output (whose masks begin at </think>, so the two never mask the same row). Clover's own
+  // masks as structured output. A forced close takes precedence inside Mistral's optional reasoning. Clover's own
   // decoding modes (no drafter) apply their generation_config controls instead.
   ThinkControl tc;
-  bool think_off_enforced = false;  // Inkling-2 with thinking off: the cap of 0 below, not one the request set
+  bool think_off_enforced = false;
   {
     int cap = think_cap_of(r.think_cap, r.thinking_budget);
     // Inkling-2 reads "Thinking effort level: 0" as a hint and reasons anyway in most replies (a few hundred characters
@@ -3590,10 +3760,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     // tokens spent on reasoning), so thinking off (effort none, enable_thinking false, a numeric effort of 0) is
     // enforced as a cap of 0 there, as thinking_control.hard_cap 0 does: <|content_thinking|> is forbidden where the
     // reply starts. A cap the request set stays as it is.
-    if (ink2_ && cap < 0) {
-      const std::string level = inkling2_thinking_level(r);
-      if (level == "none" || level == "0") cap = 0, think_off_enforced = true;
-    }
+    if ((ink2_ || nemochonk_) && cap < 0 && (res.thinking_level == "none" || res.thinking_level == "0"))
+      cap = 0, think_off_enforced = true;
     // (thinking turned off: no reasoning to cap, and a control waiting for a <think> would keep the request out of
     // batches for its whole reply. A template that opens the reasoning all the same, thinking off or not, still gets
     // it capped: for a cap of 0, the close is then its first token.)
@@ -3603,7 +3771,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     // Inkling-2's "Thinking effort level: 0" is a prompt hint rather than a closed think tag, so a requested cap
     // still arms in kPre there (disarming at <|content_text|> if the model skips thinking, or enforcing the cap if
     // it still opens <|content_thinking|>).
-    if (cap >= 0 && think_close_ >= 0 && !clover_own && (!think_off || think || ink2_)) {
+    // Tekken's lowest effort is still a reasoning mode.
+    if (cap >= 0 && think_close_ >= 0 && !clover_own && (!think_off || think || ink2_ || nemochonk_)) {
       std::vector<int> forced = r.think_close_text.empty() ? std::vector<int>() : tok_.encode(r.think_close_text);
       forced.push_back(think_close_);  // (ThinkControl::start shortens it to fit the cap, think_close_for)
       const bool on_call =
@@ -3634,6 +3803,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   int p = start;
   int last_chunk_row = 0;
   int saved_ckpt = -1;  // the checkpoint this prefill saves (DFlash2: its ring snapshot follows the prompt commit)
+  // Slot order: two turn checkpoints, NemoChonk's control pair, then the optional system prefix.
+  TurnCheckpoint* const control_end = nemochonk_ ? &slot.ckpts[2] : nullptr;
+  const bool save_controls = control_end && boundary >= 0 && boundary < n;
   // The checkpoint this request's turn boundary overwrites: an invalid one, else one saved at a tool
   // response, else the oldest (NI_QUERY_CKPT=0: the oldest of all, as before). The template renders the
   // assistant turns after the last user query with their reasoning and those before it without, so when
@@ -3656,8 +3828,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   auto victim = [&]() {
     auto rank = [&](const TurnCheckpoint& k) { return k.pos < 0 ? 0 : keep_query && k.query ? 2 : 1; };
     TurnCheckpoint* c = nullptr;
-    for (auto& k : slot.ckpts)
-      if (!k.prefix && (!c || rank(k) < rank(*c) || (rank(k) == rank(*c) && k.pos < c->pos))) c = &k;
+    for (auto& k : slot.ckpts) {
+      if (k.prefix || &k == control_end) continue;
+      if (!c || rank(k) < rank(*c) || (rank(k) == rank(*c) && k.pos < c->pos)) c = &k;
+    }
     logd("checkpoints: %s boundary at %d overwrites %s", query ? "query" : "tool", boundary,
          c->pos < 0 ? "an empty one" : (std::string(c->query ? "query" : "tool") + " at " + std::to_string(c->pos)).c_str());
     c->temporary = false;
@@ -3763,25 +3937,29 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // (q20::group_chunks); the engine's own cap keeps Ts[] below in bounds)
   const int pgroup = std::min(model_->prefill_group(), 8);
   std::unique_ptr<Encoder> last, last2;
-  while (p < n) {
+  while (p < n || repeat) {
     if (last2) {
       last2->wait();
       last2.reset();
     }
     if (cancelled && cancelled()) {
       if (last) last->wait();
+      // NemoChonk commits both GDP and KV at every chunk. No deferred drafter state needs the final pass.
+      // Before the first chunk, the restore (possibly a copy from another slot) is still in e.
+      const bool keep_live = nemochonk_ && p > 0;
+      if (keep_live && p == start) e->commit_and_wait();
       e.reset();
       if (dfl_) dfl_->end_prefill();
       if (lili_) lili_->end_prefill();
-      // Keep only checkpoints from the reused prefix. A checkpoint saved by this unfinished prefill may not
-      // have its matching drafter ring yet: that snapshot is committed when the whole prompt has been read.
+      // Otherwise keep only checkpoints from the reused prefix. A new checkpoint may not have its
+      // matching drafter ring yet: that snapshot is committed when the whole prompt has been read.
       const TurnCheckpoint* keep = nullptr;
-      const int before = std::min(start, int(common));
+      const int before = keep_live ? p : std::min(start, int(common));
       for (auto& c : slot.ckpts) {
         if (c.pos > before) c.pos = -1;
         if (c.pos > 0 && (!keep || c.pos > keep->pos)) keep = &c;
       }
-      if (keep) {
+      if (!keep_live && keep) {
         auto rewind = g.begin();
         model_->restore(*rewind, s, *keep);
         if (dfl_) {
@@ -3795,20 +3973,25 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
           NhDrafter::rewind(*slot.lseq, keep->pos);
         }
         rewind->commit_and_wait();
-        slot.tokens.assign(keys.begin(), keys.begin() + keep->pos);
+      }
+      s.embeds = nullptr;
+      if (keep_live || keep) {
+        const int done = keep_live ? p : keep->pos;
+        slot.tokens.assign(keys.begin(), keys.begin() + done);
         slot.img_spans.clear();
         slot.img_digests.clear();
+        // A completed chunk can end inside an image. Keep the full span and digest for matching;
+        // slot.tokens still limits reuse to the rows actually read.
         for (size_t i = 0; i < mm.spans.size(); ++i)
-          if (mm.spans[i].pos + mm.spans[i].n <= keep->pos) {
+          if (keep_live ? mm.spans[i].pos < done : mm.spans[i].pos + mm.spans[i].n <= done) {
             slot.img_spans.push_back(mm.spans[i]);
             slot.img_digests.push_back(mm.digests[i]);
           }
-        s.embeds = nullptr;
-        disk_filled(slot, keep->pos, keep->pos);  // trim the discarded suffix without assigning new KV provenance
+        disk_filled(slot, keep_live ? start : done, done);  // only the new rows have new KV provenance
         slot.live_ok = false;
         ++slot.gen;
         ++slot.version;
-        logd("checkpoints: cancelled prefill kept the completed checkpoint at %d", keep->pos);
+        logd("checkpoints: cancelled prefill kept %s at %d", keep_live ? "live state" : "the completed checkpoint", done);
       } else {
         drop_slot(slot);
       }
@@ -3817,6 +4000,14 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       if (live) live->phase.store(3, std::memory_order_relaxed);
       logi("chat: cancelled during prefill at %d of %d tokens after %.0f ms", p, n, res.prefill_ms);
       return res;
+    }
+    if (repeat) {
+      // The full prompt is in the slot. Apply this request's grammar, thinking cap and sampler afresh.
+      nemochonk_->encode_readout(*e, s, *repeat, sp);
+      e->commit();
+      t_enc = now_ms() - t0;
+      h_commit = Encoder::host_ms();
+      break;
     }
     // a chunk is long: the turn goes to a waiting request at once (no NI_TURN_MS)
     if (p > start && p <= capture_from && contended(false)) {
@@ -3984,14 +4175,22 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     p += T;
     // A client may trim the last message before it sends the next turn. Keep an already computed
     // chunk boundary in a spare checkpoint, leaving the other one for the exact turn boundary.
-    if (trimmed_turn_cache_ && !dfl_ && !lili_ && !mmp && start == 0 && p >= C && p > pbound && boundary - p >= 64 &&
-        boundary - p < C + 64 && slot.ckpts[0].pos < 0 && slot.ckpts[1].pos < 0) {
+    // Two balanced chunks can split an image before row C. NemoChonk can resume inside that image.
+    // When the tail grows, move a temporary NemoChonk checkpoint forward, never a saved turn.
+    const bool reusable_chunk = mmp ? nemochonk_ != nullptr : p >= C && (nemochonk_ || start == 0);
+    if (trimmed_turn_cache_ && !dfl_ && !lili_ && reusable_chunk && p > pbound &&
+        boundary - p >= 64 && boundary - p < C + 64 && slot.ckpts[1].pos < 0 &&
+        (slot.ckpts[0].pos < 0 || (nemochonk_ && slot.ckpts[0].temporary))) {
       slot.ckpts[0].temporary = true;
       slot.ckpts[0].query = false;
       model_->save(*e, s, slot.ckpts[0], p);
     }
     if (p == pbound) model_->save(*e, s, *prefix_slot(), pbound);
-    if (p == boundary) model_->save(*e, s, *victim(), boundary);
+    if (p == boundary) {
+      if (save_controls) nemochonk_->save_prefill_boundary(*e, s, *victim(), boundary);
+      else model_->save(*e, s, *victim(), boundary);
+    }
+    if (save_controls && p == n) model_->save(*e, s, *control_end, n);
     // DFlash2: once every prompt row is captured (a rerun included), disarm the hook and project the rows into
     // the drafter's ring: behind the trunk's command buffer, encoded while the GPU runs it (the first token
     // does not wait for it; the first drafting pass is queued after it), or in it with NI_MTP_DEFER=0
@@ -4036,6 +4235,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     }
   }
   e->wait();
+  if (nemochonk_ && !repeat) {
+    if (saved_ckpt >= 0) nemochonk_->save_readout(slot.ckpts[size_t(saved_ckpt)], save_controls);
+    if (save_controls) nemochonk_->save_readout(*control_end);
+  }
   // NI_VPF: the short suffix's rows ran as verify passes, whose sampler wrote one token per row; the last row's is
   // the reply's first token (the small-prefill path samples it in its last chunk's pass instead)
   if (vpf_samp >= 0) s.tokens()[n] = q35_->samples()[vpf_samp];
@@ -4079,10 +4282,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // returned turns, unless the template writes a newline of its own there: think_ws_; the Nano 9B v2's tags as text;
   // Flint's calls in GLM's markup)
   OutputParser parser(tok_, think_open_, think_close_, tc_open_, tc_close_, think, !call_tools.empty(), call_tools,
-                      ink2_ ? false : think_tools,
+                      ink2_ || nemochonk_ ? false : think_tools,
                       ((nh_ != nullptr || dory_ != nullptr || flint_ != nullptr) && think_ws_) || ink2_ != nullptr,
-                      text_tags_,
-                      ink2_ ? CallFormat::Inkling2 : flint_ ? CallFormat::Glm : hy4_ ? CallFormat::Hy4 : CallFormat::QwenXml);
+                      text_tags_, call_format());
   const auto& eos = stop_ids_;
   double t1 = now_ms();
   int gen = 0;
@@ -5120,7 +5322,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       }
       if (pending) {  // the step in flight waits for its mask
         const double tm = now_ms();
-        if (g_on) gm->fill_mask(gst, mw);
+        if (g_on && !(tc.near(1) && parser.in_think())) gm->fill_mask(gst, mw);
         else if (tc.armed()) tc.fill(mw, size_t(s.mask_words), s.tokens(), pos, 1, nullptr, 1);
         else memset(mw, 0xff, mbytes);
         mask_ms += now_ms() - tm;
@@ -5168,7 +5370,6 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   if (tc.on()) {
     res.think_forced = tc.forced();
     res.think_tokens = tc.count();
-    // (thinking off enforced on Inkling-2: logged only when the model opened its reasoning all the same)
     if (!think_off_enforced || tc.count() > 0)
       logi("chat: thinking budget %d: %d reasoning tokens%s%s", tc.cap(), tc.count(), tc.forced() ? ", close forced" : "",
            tc_direct || tc_handed ? " (plain steps from the hand-over)" : "");
@@ -5336,6 +5537,7 @@ std::string Engine::thinking_level(const ChatRequest& r, bool think, bool reason
 }
 
 std::string Engine::request_thinking_level(const ChatRequest& r, bool think) const {
+  if (nemochonk_) return nemochonk_thinking_level(r);
   if (ink2_) return inkling2_thinking_level(r);
   const std::string level = thinking_level(r, think, reasoning_effort_template_, think_open_ >= 0 || text_tags_.think);
   return xhigh_high_effort_ ? xhigh_high_thinking_level(level, r) : level;
@@ -5447,7 +5649,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
   if (res.images) images = *res.images;
   std::string text;
   try {
-    if (vision_ && vision::image_sources(r2.messages).size() != images.size()) return;
+    if (vision_ && vision::image_sources(r2.messages, nemochonk_ != nullptr).size() != images.size()) return;
     text = render(r2, false);
   } catch (...) {
     return;
@@ -5455,7 +5657,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
   const size_t mpos = text.rfind(marker);
   const size_t cut = mpos == std::string::npos
                          ? std::string::npos
-                         : text.rfind(ink2_ ? "<|message_user|>" : flint_ ? "<|user|>" : "<|im_start|>", mpos);
+                         : text.rfind(nemochonk_ ? "[INST]" : ink2_ ? "<|message_user|>" : flint_ ? "<|user|>" : "<|im_start|>", mpos);
   if (cut == std::string::npos) return logd("history: nothing, no marker in the rendered text");
   text.resize(cut);
   std::vector<int> t2 = tok_.encode(text);
@@ -5699,7 +5901,8 @@ DraftResult Engine::draft(const std::string& key, const std::string& after, cons
           default_template_kwargs(q);
         });
     dp = draft_prompt(answered, text, [&](const ChatRequest& q) {
-      if (vision_ && vision::image_sources(q.messages).size() != images.size()) throw vision::Error("images");
+      if (vision_ && vision::image_sources(q.messages, nemochonk_ != nullptr).size() != images.size())
+        throw vision::Error("images");
       return render(q, false);
     });
   } catch (...) {

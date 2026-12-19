@@ -36,6 +36,7 @@
 namespace ni {
 class Hy4Flash;
 class Inkling2;
+class NemoChonk;
 }
 
 namespace ni::splash {
@@ -104,6 +105,7 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk);
 // another architecture is refused with this message before any plan or load reads the Qwen3.5 family's fields from it.
 // model_plan throws it (std::runtime_error) and the engine's load stops with it.
 std::string unsupported_model(const std::string& model_dir);
+bool has_model_config(const std::string& dir);
 bool prompt_opens_thinking(const std::string& text);  // a rendered prompt that ends inside the reasoning
 std::string validate_token_suppression(const std::string& model_dir, const std::string& suppress_tokens);
 
@@ -137,6 +139,13 @@ size_t flash_next_model_budget(const MemPlan& mp, int slots, int context, size_t
 // and a pin holding every expert never groups and never pays. group_slots is 0 for every model but a streamed
 // Q2_0 trunk pack, so for everything else this is the plain planned sizing, uncharged.
 q20::GroupWorld planned_group_world(const MemPlan& m, int slots, int ctx, size_t budget);
+struct StoreFit {
+  static constexpr const char* kShortPin = "NI_EXPERT_STORE must hold at least three layers of experts";
+  int start_ctx;
+  size_t reserve = 0;  // beyond the minimum store already in weights
+  bool short_pin = false;
+};
+StoreFit store_fit(const MemPlan& m, int context);
 // The prefill chunk (rows) the engine picks when none is given: 2048, or 1024 when 2048-row buffers would leave
 // less than one conversation of `context` tokens in the budget (activations scale with the chunk), less (a multiple of
 // 64, at least 256) when 1024-row ones would leave less than the tokens the engine starts with (the context, up to 8K)
@@ -214,7 +223,7 @@ StartPlan start_plan(const std::string& model_dir, const EngineOptions& opt, siz
 // What the engine needs to start a model (it refuses to load it past the budget): the weights, the MTP head, the
 // drafter plan_load keeps, prefill buffers for `prefill_chunk` rows plus the group-slot charge the store-world
 // choice predicts for `budget` (planned_group_world; 0 for every model but a streamed Q2_0 pack whose predicted
-// store stays incomplete), the slots' state and an 8k-token conversation (min(context, 8192)). From config.json
+// store stays incomplete), the slots' state and the conversation and store reserve from store_fit. From config.json
 // and the safetensors headers alone, so `kapitsa serve` can check a model before downloading it (hub::plan_dir).
 struct StartNeed {
   size_t bytes = 0;
@@ -274,6 +283,11 @@ std::string chat_template_sort_left(const std::string& src);        // the first
 // no minja polyfills and system messages after the first stay where they are.
 std::string render_chat(const minja::chat_template& tmpl, const ChatRequest& r, bool add_generation_prompt,
                         bool images = false, bool native = false);
+// base_bytes: the turn boundary in the rendered string, before optional thinking controls.
+// A text-only conversion has no encoder: reject image parts rather than feeding bare [IMG] tokens to the model.
+std::string render_nemochonk_chat(const ChatRequest& r, bool add_generation_prompt = false, size_t* base_bytes = nullptr,
+                                  bool images = true);
+std::string nemochonk_thinking_level(const ChatRequest& r);
 // Inkling-2-Mini (chat_template.jinja): direct C++ renderer (minja lacks tojson/dictsort kwargs and float filter)
 // and matching effort resolver shared with Engine::request_thinking_level.
 std::string render_inkling2_chat(const ChatRequest& r, bool images = false);
@@ -466,6 +480,10 @@ class Engine {
   // The sampling settings a request gets when it names none: the model's (Nemotron-H: generation_config.json),
   // else Qwen's recommended 0.6 / 0.95 / 20.
   ChatRequest request_defaults() const { return defaults_; }
+  CallFormat call_format() const {
+    return nemochonk_ ? CallFormat::NemoChonk : ink2_ ? CallFormat::Inkling2 : flint_ ? CallFormat::Glm
+         : hy4_ ? CallFormat::Hy4 : CallFormat::QwenXml;
+  }
   // Renders the prompt for a request (for debugging / token counting). With an image encoder, image parts render as
   // the model's image placeholder (one token per image: chat() expands it to the image's rows); without one, image and
   // video parts become a short note. A system message after the first message becomes a system turn in place (the
@@ -725,6 +743,7 @@ class Engine {
   Flint* flint_ = nullptr;   // model_ when it is a Flint model
   Hy4Flash* hy4_ = nullptr;  // model_ when it is Hy4-flash
   Clover* clover_ = nullptr;  // model_ when it is Clover (block diffusion; q35_ too)
+  NemoChonk* nemochonk_ = nullptr;
   Inkling2* ink2_ = nullptr;  // model_ when it is Inkling-2-Mini (inkling2_loop)
   int flint_ngram_ = 0;      // Flint: prompt-lookup drafts per cycle (0: plain decoding)
   // Flint: self-drafts per cycle at long contexts (Flint::encode_draft; 0: none), their full-attention layers' window,
@@ -801,7 +820,7 @@ class Engine {
     return narrow_chunk_ > 0 && narrow_chunk_ < C && rows < 2 * int64_t(C) ? narrow_chunk_ : C;
   }
   int context_fit_ = 0;  // see context_fit()
-  bool trimmed_turn_cache_ = false;  // plain Qwen35 recurrent state can resume from a completed chunk
+  bool trimmed_turn_cache_ = false;  // plain Qwen35 and NemoChonk can resume from a completed chunk
   bool prefix_copy_ = true;   // a slot without the prefix checkpoint copies another's (NI_PREFIX_COPY=0: reads it)
   bool prefix_ckpt_ = false;  // slots keep a prefix checkpoint (TurnCheckpoint::prefix)
   size_t fixed_bytes_ = 0;  // allocated at start (model, buffers, slots' state): context_fit_'s base

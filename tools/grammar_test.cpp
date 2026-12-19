@@ -627,9 +627,9 @@ int main(int argc, char** argv) {
     char tmp[] = "/tmp/kapitsa-gram-dup-XXXXXX";
     if (mkdtemp(tmp)) {
       const std::string path = std::string(tmp) + "/tokenizer.json";
+      const std::string value(1020, 'x');
       {
-        std::ofstream f(path);
-        f << R"({
+        ojson tokenizer = J(R"({
           "model": {
             "type": "BPE",
             "vocab": {
@@ -642,7 +642,11 @@ int main(int argc, char** argv) {
           "added_tokens": [
             { "id": 8, "content": "<|im_end|>", "special": true }
           ]
-        })";
+        })");
+        const std::string literal = '"' + value + '"';
+        tokenizer["model"]["vocab"][literal] = 9;
+        tokenizer["model"]["vocab"]["\"," + literal] = 10;
+        std::ofstream(path) << tokenizer;
       }
       Tokenizer dtok;
       dtok.load(path);
@@ -669,6 +673,20 @@ int main(int argc, char** argv) {
       GrammarState st_enum = gm_enum.start();
       gm_enum.advance(st_enum, 0);  // opening '"' -> walk_thread on literal '?'
       check_all_match(gm_enum, st_enum, "duplicate-byte tokens: fill_mask matches advance() on a literal walk (walk_thread)");
+
+      ojson pair = J(R"({"type":"array","prefixItems":[{"type":"string"},{}]})");
+      pair["prefixItems"][1]["const"] = value;
+      GrammarMatcher gm(json_grammar(pair, true), dtt);
+      GrammarState s = gm.start();
+      std::vector<uint32_t> mask(size_t(dtt->words()));
+      gm.advance_text(s, "[\"");
+      gm.fill_mask(s, mask.data());
+      const bool exit_ok = bit(mask, 10) && !bit(mask, 9);
+      gm.advance_text(s, "\",");
+      gm.fill_mask(s, mask.data());
+      check(exit_ok && bit(mask, 9) && !bit(mask, 10), "1024-byte token: a long literal after a string exit or on its own");
+    } else {
+      check(false, "create a temporary tokenizer for the mask checks");
     }
   }
   if (!model.empty()) mask_tests(model, quick, grammars, instances);

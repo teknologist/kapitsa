@@ -748,8 +748,7 @@ int run(const Options& o) {
     return fail(e.what());
   }
   if (ref.kind == hub::ModelRef::kLocal) {
-    struct stat st;
-    if (stat((ref.dir + "/config.json").c_str(), &st) != 0)
+    if (!has_model_config(ref.dir))
       return fail(ref.dir + " has no config.json. --model takes a model folder, a model name (kapitsa --help) or a Hugging Face repo.", 2);
   }
   if (!external || ref.kind == hub::ModelRef::kLocal)

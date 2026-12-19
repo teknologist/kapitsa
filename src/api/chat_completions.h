@@ -35,13 +35,24 @@ void chat_tools(const ojson& body, ChatRequest& r);
 // tool_choice (required, or a named function), parallel_tool_calls and strict tools ("strict": true in a function),
 // over `tools`, every tool a call may name (ChatRequest::call_tools: the declared ones and the deferred ones). Null when
 // nothing constrains the reply. Throws ApiError (400) for a malformed or unsupported one.
-std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tools);
+std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tools,
+                                            CallFormat format = CallFormat::QwenXml);
 
 // Parse a /v1/chat/completions JSON body into a ChatRequest starting from `defaults`. Normalizes "developer" roles to
 // "system", parses stringified tool_calls[].function.arguments into objects while recording raw value spellings,
 // preserves raw cache_salt and Splash seed validation semantics, and guards malformed stop/message fields. Throws
 // ApiError (400) for invalid bodies/fields.
-ChatRequest chat_request(const ojson& body, const ChatRequest& defaults = ChatRequest{});
+ChatRequest chat_request(const ojson& body, const ChatRequest& defaults = ChatRequest{},
+                         CallFormat format = CallFormat::QwenXml);
+
+struct ChatReasoning {
+  ChatReasoning() = default;
+  ChatReasoning(const ojson& body, CallFormat format);
+  bool add(ojson& message, const std::string& text) const;
+
+ private:
+  bool include_ = true, mistral_ = false;
+};
 
 // The stream: a chat.completion.chunk with the assistant's role at begin(), one per delta's reasoning
 // (reasoning_content), text (content) and tool calls (tool_calls, indexed across the reply), then one with
@@ -50,8 +61,8 @@ ChatRequest chat_request(const ojson& body, const ChatRequest& defaults = ChatRe
 // with an empty delta and llama.cpp's prompt_progress object while the prompt is read (progress()).
 class ChatCompletionsStream : public StreamWriter {
  public:
-  ChatCompletionsStream(std::string id, std::string model, long created)
-      : id_(std::move(id)), model_(std::move(model)), created_(created) {}
+  ChatCompletionsStream(std::string id, std::string model, long created, ChatReasoning reasoning = {})
+      : id_(std::move(id)), model_(std::move(model)), created_(created), reasoning_(reasoning) {}
   std::string begin(const ChatResult& prompt) override;
   std::string delta(const ChatDelta& d) override;
   std::string keepalive() override;
@@ -63,6 +74,7 @@ class ChatCompletionsStream : public StreamWriter {
                     const ojson* progress = nullptr) const;
   std::string id_, model_;
   long created_;
+  ChatReasoning reasoning_;
   size_t tools_ = 0;  // tool calls sent: the next one's index
 };
 

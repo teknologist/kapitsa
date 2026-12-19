@@ -1,4 +1,4 @@
-// Structured output: the grammars a reply can be held to (a JSON Schema, any JSON object, Qwen's XML tool calls with
+// Structured output: the grammars a reply can be held to (a JSON Schema, any JSON object, XML or Mistral tool calls with
 // their arguments following each tool's schema) and the token masks that keep generation inside one. No dependency
 // beyond nlohmann::json: a JSON-Schema subset compiles into a graph of value nodes, a pushdown matcher walks it byte by
 // byte (and by the tool-call tokens), and the vocabulary's bytes, in a trie, are walked through the matcher's state to
@@ -30,6 +30,20 @@ struct GrammarError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+enum class CallFormat {
+  QwenXml,   // <function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function> (Qwen3.5+'s templates)
+  Glm,       // NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>... (GLM-4.5's and 4.7's, Flint's)
+  Hy4,       // Glm's markup with Hy4-flash's ":opensource" tags (<arg_key:opensource>...), every call of the turn inside
+             // <tool_calls:opensource>...</tool_calls:opensource>, whose two tokens the parser drops
+  NemoChonk,  // [TOOL_CALLS]name[ARGS]{...}, ended by a control outside the object or EOS
+  Inkling2,  // <|message_model|>[name]<|content_thinking|>/<|content_text|>/<|content_invoke_tool_json|>...<|end_message|>
+};
+
+inline bool mistral_tool_name(const std::string& name) {
+  static constexpr char chars[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-.:/";
+  return !name.empty() && name.find_first_not_of(chars) == std::string::npos;
+}
+
 // What a request asks of its reply after the reasoning (the API translations fill it in)
 struct OutputSpec {
   enum class Format : uint8_t { kText, kJsonObject, kJsonSchema };
@@ -38,6 +52,7 @@ struct OutputSpec {
   bool strict = false;   // kJsonSchema: objects take no keys their schema does not declare unless it says they may
   enum class Tools : uint8_t { kAuto, kRequired, kNamed };
   Tools tools = Tools::kAuto;
+  CallFormat call_format = CallFormat::QwenXml;
   std::string tool;      // kNamed: the tool's name as the prompt declares it
   bool parallel = true;  // a reply may make more than one call
   std::vector<std::string> strict_tools;  // tools whose arguments follow their schema whatever the choice
@@ -56,7 +71,7 @@ std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojso
 std::shared_ptr<const Grammar> json_grammar(const ojson& schema, bool strict = false);
 // One line on what a grammar holds (logs, tests)
 std::string grammar_summary(const Grammar& g);
-// Whether the grammar has tool calls (the model must have <tool_call> / </tool_call> tokens)
+// Whether the grammar has tool calls
 bool grammar_calls(const Grammar& g);
 
 // One position in a grammar: the parses the reply so far leaves open (several only under anyOf and the like). Plain
@@ -76,8 +91,8 @@ struct GrammarState {
   bool dead() const { return threads.empty(); }
 };
 
-// The vocabulary as the matcher reads it: the text tokens' bytes in a trie, the added tokens as atoms (<tool_call> and
-// </tool_call> are the calls' delimiters, the end-of-turn ids end a reply, any other is never allowed), and the cache
+// The vocabulary as the matcher reads it: the text tokens' bytes in a trie, the added tokens as atoms (tool and
+// reasoning controls and end-of-turn ids; any other is never allowed), and the cache
 // of free-text token sets. Built once per tokenizer (~0.1 s for Qwen's 248K tokens); thread-safe.
 class TokenTable {
  public:
@@ -103,10 +118,11 @@ class TokenTable {
   int ntok_ = 0;                    // tokenizer ids
   std::vector<std::string> bytes_;  // text tokens' bytes (empty for atoms)
   std::vector<int16_t> sym_;        // -1 text, else the atom's symbol
-  std::vector<int> eos_;
+  std::vector<int> eos_, controls_;
   int tc_open_ = -1, tc_close_ = -1;
   // the trie, in preorder: node 0 is the root; node i's subtree is [i, end_[i])
-  std::vector<uint8_t> byte_, depth_;
+  std::vector<uint8_t> byte_;
+  std::vector<int> depth_;
   std::vector<int32_t> tok_, dup_next_;
   std::vector<uint32_t> end_;
   int max_depth_ = 0;
@@ -120,7 +136,7 @@ class GrammarMatcher {
  public:
   // table may be null for byte-level use (advance_text, tests)
   GrammarMatcher(std::shared_ptr<const Grammar> g, std::shared_ptr<const TokenTable> table);
-  GrammarState start() const;
+  GrammarState start(bool optional_think = false) const;
   // Feeds a token: false (the state is then dead) when the grammar does not allow it. An end-of-turn id leaves the
   // state as it is, allowed where the reply may end.
   bool advance(GrammarState& s, int token) const;

@@ -16,7 +16,7 @@ namespace ni {
 namespace gram {
 
 // Symbols the matcher reads: bytes 0-255, then the added tokens as atoms
-constexpr int kSymOpen = 256, kSymClose = 257, kSymOther = 258, kSymEos = 259;
+enum : int16_t { kSymOpen = 256, kSymClose, kSymOther, kSymEos, kSymArgs, kSymThink, kSymEndThink };
 constexpr int kMaxDepth = 128;          // frames a parse may hold (nesting)
 constexpr int kMaxThreads = 32;         // parses kept at once (anyOf)
 constexpr int kWsMax = 48, kNlMax = 2;  // whitespace between two JSON tokens: bytes, newlines
@@ -211,8 +211,8 @@ class Grammar {
     int params = -1;  // the parameters' node (an Obj), -1: the call's body is free
   };
   std::vector<Tool> tools;
-  int names = -1;  // trie of the tools' names + '>'
-  bool parallel = true;
+  int names = -1;  // tool names, with a trailing '>' for XML
+  bool parallel = true, mistral = false;
   std::vector<GNode> nodes;
   std::vector<LitTrie> tries;
 
@@ -306,10 +306,9 @@ class Compiler {
     return add(std::move(n));
   }
 
-  // A tool's parameters: an object whose top-level properties are the call's XML parameters
   int params(const ojson& s0, int depth) {
     const ojson s = deref(s0, depth);
-    if (s.is_boolean()) return object(ojson::object(), depth, true);
+    if (s.is_boolean()) return object(ojson::object(), depth, !g_.mistral);
     if (!s.is_object()) throw GrammarError("a tool's parameters must be a JSON Schema object");
     ojson m = s;
     if (m.contains("allOf")) {
@@ -318,7 +317,7 @@ class Compiler {
       if (all.is_array())
         for (const ojson& p : all) m = merge(m, deref(p, depth));
     }
-    return object(m, depth, true);
+    return object(m, depth, !g_.mistral);
   }
 
  private:
@@ -814,6 +813,8 @@ std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojso
       const std::string name = f["name"].get<std::string>();
       if (!spec.allowed.empty() && std::find(spec.allowed.begin(), spec.allowed.end(), name) == spec.allowed.end())
         continue;
+      if (spec.call_format == CallFormat::NemoChonk && !mistral_tool_name(name))
+        throw GrammarError("tool \"" + name + "\": invalid Mistral function name");
       const bool strict = std::find(spec.strict_tools.begin(), spec.strict_tools.end(), name) != spec.strict_tools.end();
       offered.push_back({name, f.contains("parameters") ? &f["parameters"] : nullptr, strict});
     }
@@ -827,6 +828,7 @@ std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojso
   }
   auto g = std::make_shared<Grammar>();
   g->parallel = spec.parallel;
+  g->mistral = spec.call_format == CallFormat::NemoChonk;
   std::vector<std::pair<const Offered*, bool>> calls;  // the tools a call may name, and whether its arguments follow the schema
   if (spec.tools == T::kNamed) {
     const Offered* o = nullptr;
@@ -845,7 +847,7 @@ std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojso
   } else {
     bool any_strict = false;
     for (const Offered& x : offered) any_strict = any_strict || x.strict;
-    if (!fmt && !any_strict && spec.allowed.empty()) return nullptr;
+    if (!fmt && !any_strict && spec.allowed.empty() && (!g->mistral || g->parallel)) return nullptr;
     for (const Offered& x : offered)
       if (callable(x.name)) calls.push_back({&x, x.strict});
     if (calls.empty() && !fmt) return nullptr;  // (text, and no tool to call)
@@ -878,7 +880,7 @@ std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojso
         logi("grammar: tool %s: %s; its arguments are not held to its schema", o->name.c_str(), e.what());
       }
     }
-    names.add(t.name + ">", int(g->tools.size()));
+    names.add(g->mistral ? t.name : t.name + ">", int(g->tools.size()));
     g->tools.push_back(std::move(t));
   }
   if (!g->tools.empty()) {
@@ -919,7 +921,7 @@ using Frame = GrammarState::Frame;
 using Thread = std::vector<Frame>;
 
 enum FK : uint8_t { F_PROG, F_OBJ, F_KEY, F_ARR, F_STR, F_NUM, F_LIT, F_CALL, F_PARAMS, F_RAW };
-enum : uint8_t { P_START, P_DONE };
+enum : uint8_t { P_OPTIONAL_THINK, P_THINK, P_START, P_DONE };
 enum : uint8_t { O_OPEN, O_FIRST, O_COLON, O_VALUE, O_AFTER, O_NEXT };
 enum : uint8_t { A_OPEN, A_FIRST, A_AFTER, A_ITEM };
 enum : uint8_t { N_START, N_MINUS, N_ZERO, N_INT, N_DOT, N_FRAC, N_E, N_ESIGN, N_EXP };
@@ -1073,51 +1075,44 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
     switch (f.kind) {
       case F_PROG: {
         using Top = Grammar::Top;
-        if (f.st == P_START) {
-          if (g.top == Top::kTextOrCalls) {  // free text, then calls
-            if (sym == kSymOpen) {
-              f.st = P_DONE;
-              f.n = 0;
-              Frame c;
-              c.kind = F_CALL;
-              c.st = C_LIT;
-              w.push_back(c);
-              return;
-            }
-            if (sym > 255) dead();
+        if (f.st == P_OPTIONAL_THINK) {
+          if (sym == kSymThink) {
+            f.st = P_THINK;
             return;
           }
-          if (gap()) return;
-          if (sym == kSymOpen && g.top != Top::kJson) {
-            f.st = P_DONE;
-            f.n = 0;
-            Frame c;
-            c.kind = F_CALL;
-            c.st = C_LIT;
-            w.push_back(c);
+          f.st = P_START;
+        }
+        if (f.st == P_THINK) {
+          if (sym <= 255 || sym == kSymThink) return;
+          f.st = P_START;
+          if (sym == kSymEndThink) return;
+          if (sym != kSymOpen) {
+            dead();
             return;
           }
-          if (g.top == Top::kJson || g.top == Top::kJsonOrCalls) {
-            f.st = P_DONE;
-            f.x = 1;  // the reply is the JSON
-            begin_value(g, out, i, g.root, sym);
-            return;
-          }
+        }
+        if (f.st == P_DONE && (f.x == 1 || !g.parallel)) {
           dead();
           return;
         }
-        // after the value, or a call
-        if (f.x == 1 || !g.parallel) {
-          dead();
-          return;
-        }
-        if (gap()) return;
-        if (sym == kSymOpen) {
+        if (sym == kSymOpen && g.top != Top::kJson) {
+          f.st = P_DONE;
           f.n = 0;
           Frame c;
           c.kind = F_CALL;
-          c.st = C_LIT;
+          c.st = g.mistral ? C_NAME : C_LIT;
           w.push_back(c);
+          return;
+        }
+        if (f.st == P_START && g.top == Top::kTextOrCalls) {
+          if (sym > 255) dead();
+          return;
+        }
+        if (gap()) return;
+        if (f.st == P_START && (g.top == Top::kJson || g.top == Top::kJsonOrCalls)) {
+          f.st = P_DONE;
+          f.x = 1;  // the reply is the JSON
+          begin_value(g, out, i, g.root, sym);
           return;
         }
         dead();
@@ -1134,13 +1129,21 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
             return;
           case C_NAME: {
             const LitTrie& t = g.tries[size_t(g.names)];
+            if (g.mistral && sym == kSymArgs && t.n[f.a].val >= 0) {
+              const int p = g.tools[size_t(t.n[f.a].val)].params;
+              f = Frame{};
+              f.kind = F_OBJ;
+              f.node = uint32_t(p < 0 ? Grammar::kAnyObj : p);
+              f.st = O_OPEN;
+              return;
+            }
             const int c = t.child(int(f.a), sym);
             if (c < 0) {
               dead();
               return;
             }
             f.a = uint32_t(c);
-            if (t.n[size_t(c)].val >= 0) f.node = uint32_t(t.n[size_t(c)].val), f.st = C_NL;
+            if (!g.mistral && t.n[size_t(c)].val >= 0) f.node = uint32_t(t.n[size_t(c)].val), f.st = C_NL;
             return;
           }
           case C_NL: {
@@ -1593,7 +1596,7 @@ bool can_end(const Grammar& g, const Thread& w) {
     const Frame& f = w[k];
     const GNode& nd = g.nodes[f.kind == F_CALL ? 0 : size_t(f.node)];
     switch (f.kind) {
-      case F_PROG: return f.st == P_DONE || (f.st == P_START && g.top == Grammar::Top::kTextOrCalls);
+      case F_PROG: return f.st == P_DONE || (f.st != P_THINK && g.top == Grammar::Top::kTextOrCalls);
       case F_NUM:
         if (!num_complete(nd, f)) return false;
         continue;
@@ -1633,7 +1636,7 @@ bool pure_text(const Grammar& g, const Thread& w, int* lexer, int* sigma, int64_
       *lexer = kLexRaw, *sigma = int(f.a);
       return true;
     case F_PROG:
-      if (f.st != P_START || g.top != Grammar::Top::kTextOrCalls) return false;
+      if (f.st == P_DONE || (f.st != P_THINK && g.top != Grammar::Top::kTextOrCalls)) return false;
       *lexer = kLexFree, *sigma = 0;
       return true;
     case F_CALL:
@@ -1675,17 +1678,18 @@ void leave_text(const Grammar& g, Thread& w) {
 struct TokenTable::Bulk {
   std::vector<uint32_t> bits;  // the tokens that stay inside the text: all mask words, and/or
   std::vector<int32_t> stay;   // their ids (kept for a JSON string's content, with the characters each adds)
-  std::vector<uint16_t> stay_n;
+  std::vector<int> stay_n;
   // a JSON string's content with `bits`: le[t] the tokens adding at most t characters (t <= kLe), and those adding more
   static constexpr int kLe = 16;
   std::vector<std::vector<uint32_t>> le;
-  std::vector<std::pair<uint16_t, int32_t>> longer;
+  std::vector<std::pair<int, int32_t>> longer;
   // those that leave it: the bytes after the end of the text, in a trie (preorder; node 0 the empty rest), each node's
   // tokens toks[off[i], off[i + 1]) (with the characters before the end, a JSON string's)
-  std::vector<uint8_t> b, d;
+  std::vector<uint8_t> b;
+  std::vector<int> d;
   std::vector<uint32_t> e, off;
   std::vector<int32_t> toks;
-  std::vector<uint16_t> toks_n;
+  std::vector<int> toks_n;
   int max_depth = 0;
 };
 
@@ -1699,12 +1703,22 @@ TokenTable::TokenTable(const Tokenizer& tok, int model_vocab, const std::vector<
   dup_next_.assign(size_t(ntok_), -1);
   for (int id : eos)
     if (id >= 0 && id < ntok_) eos_.push_back(id);
+  auto control = [&](int id, int16_t sym) {
+    if (id < 0 || id >= ntok_) return;
+    controls_.push_back(id);
+    sym_[size_t(id)] = sym;
+  };
+  control(tc_open, kSymOpen);
+  control(tc_close, kSymClose);
+  if (tc_open >= 0 && tc_open == tok.find("[TOOL_CALLS]")) {
+    control(tok.find("[ARGS]"), kSymArgs);
+    control(tok.find("[THINK]"), kSymThink);
+    control(tok.find("[/THINK]"), kSymEndThink);
+  }
   std::vector<int> text;
   for (int id = 0; id < ntok_; ++id) {
     if (std::find(eos_.begin(), eos_.end(), id) != eos_.end()) sym_[size_t(id)] = kSymEos;
-    else if (id == tc_open) sym_[size_t(id)] = kSymOpen;
-    else if (id == tc_close) sym_[size_t(id)] = kSymClose;
-    else if (tok.is_added(id) || tok.token_bytes(id).empty()) sym_[size_t(id)] = kSymOther;
+    else if (sym_[size_t(id)] < 0 && (tok.is_added(id) || tok.token_bytes(id).empty())) sym_[size_t(id)] = kSymOther;
     if (sym_[size_t(id)] >= 0) continue;
     bytes_[size_t(id)] = tok.token_bytes(id);
     text.push_back(id);
@@ -1726,7 +1740,7 @@ TokenTable::TokenTable(const Tokenizer& tok, int model_vocab, const std::vector<
     }
     for (size_t k = c; k < s.size(); ++k) {
       path.push_back(uint32_t(byte_.size()));
-      byte_.push_back(uint8_t(s[k])), depth_.push_back(uint8_t(std::min<size_t>(k + 1, 255)));
+      byte_.push_back(uint8_t(s[k])), depth_.push_back(int(k + 1));
       tok_.push_back(-1), end_.push_back(0);
     }
     if (tok_[path.back()] >= 0) {
@@ -1743,7 +1757,6 @@ TokenTable::TokenTable(const Tokenizer& tok, int model_vocab, const std::vector<
     end_[path.back()] = uint32_t(byte_.size());
     path.pop_back();
   }
-  if (max_depth_ > 255) fatal("grammar: a token of %d bytes", max_depth_);
   logi("grammar: %d tokens in a %zu-node trie%s (%.0f ms)", int(text.size()), byte_.size(),
        dups ? (", " + std::to_string(dups) + " with the bytes of another").c_str() : "", now_ms() - t0);
 }
@@ -1797,7 +1810,7 @@ const TokenTable::Bulk& TokenTable::bulk(uint32_t node, int lexer, int sigma) co
     } else {
       for (int t = id; t >= 0; t = dup_next_[size_t(t)]) {
         b->stay.push_back(t);
-        b->stay_n.push_back(uint16_t(chars));
+        b->stay_n.push_back(chars);
       }
     }
   }
@@ -1808,17 +1821,17 @@ const TokenTable::Bulk& TokenTable::bulk(uint32_t node, int lexer, int sigma) co
       b->le.assign(Bulk::kLe + 1, std::vector<uint32_t>(size_t(words()), 0));
       for (size_t k = 0; k < b->stay.size(); ++k) {
         const int id = b->stay[k], c = b->stay_n[k];
-        if (c > Bulk::kLe) b->longer.push_back({uint16_t(c), id});
+        if (c > Bulk::kLe) b->longer.push_back({c, id});
         else
           for (int t = c; t <= Bulk::kLe; ++t) b->le[size_t(t)][size_t(id) >> 5] |= 1u << (id & 31);
       }
     }
-    std::vector<int32_t>().swap(b->stay), std::vector<uint16_t>().swap(b->stay_n);
+    std::vector<int32_t>().swap(b->stay), std::vector<int>().swap(b->stay_n);
   }
   std::sort(exits.begin(), exits.end());
   // exit trie: node 0 = the empty rest
   b->b.push_back(0), b->d.push_back(0), b->e.push_back(0), b->off.push_back(0);
-  std::vector<std::vector<std::pair<int32_t, uint16_t>>> at(1);
+  std::vector<std::vector<std::pair<int32_t, int>>> at(1);
   std::vector<uint32_t> path{0};
   const std::string* prev = nullptr;
   for (const auto& [rest, id, chars] : exits) {
@@ -1831,10 +1844,10 @@ const TokenTable::Bulk& TokenTable::bulk(uint32_t node, int lexer, int sigma) co
     }
     for (size_t k = c; k < rest.size(); ++k) {
       path.push_back(uint32_t(b->b.size()));
-      b->b.push_back(uint8_t(rest[k])), b->d.push_back(uint8_t(k + 1)), b->e.push_back(0), b->off.push_back(0);
+      b->b.push_back(uint8_t(rest[k])), b->d.push_back(int(k + 1)), b->e.push_back(0), b->off.push_back(0);
       at.emplace_back();
     }
-    at[path.back()].push_back({id, uint16_t(chars)});
+    at[path.back()].push_back({id, chars});
     b->max_depth = std::max(b->max_depth, int(rest.size()));
     prev = &rest;
   }
@@ -1860,11 +1873,11 @@ const TokenTable::Bulk& TokenTable::bulk(uint32_t node, int lexer, int sigma) co
 GrammarMatcher::GrammarMatcher(std::shared_ptr<const Grammar> g, std::shared_ptr<const TokenTable> table)
     : g_(std::move(g)), t_(std::move(table)) {}
 
-GrammarState GrammarMatcher::start() const {
+GrammarState GrammarMatcher::start(bool optional_think) const {
   GrammarState s;
   Frame f;
   f.kind = F_PROG;
-  f.st = P_START;
+  f.st = optional_think ? P_OPTIONAL_THINK : P_START;
   s.threads.push_back({f});
   return s;
 }
@@ -1944,7 +1957,7 @@ void GrammarMatcher::apply_bulk(uint32_t node, const Thread& th, int lexer, int 
   // a limited string (lo characters still needed, at most hi more): a token that stays inside it adds at most hi
   // characters, one that ends it adds lo to hi before its quote
   const bool limited = lo > 0 || hi >= 0;
-  auto fits = [&](uint16_t c, bool ends) { return (!ends || c >= lo) && (hi < 0 || c <= hi); };
+  auto fits = [&](int c, bool ends) { return (!ends || c >= lo) && (hi < 0 || c <= hi); };
   if (limited && hi >= 0 && !b.le.empty()) {
     const std::vector<uint32_t>& le = b.le[size_t(std::min<int64_t>(hi, TokenTable::Bulk::kLe))];
     for (size_t k = 0; k < le.size(); ++k) words[k] |= le[k];
@@ -2030,11 +2043,10 @@ void GrammarMatcher::fill_mask(const GrammarState& s, uint32_t* words) const {
     int64_t lo, hi;
     if (pure_text(*g_, th, &lexer, &sigma, &lo, &hi)) apply_bulk(0, th, lexer, sigma, words, lo, hi);
     else walk_thread(th, words);
-    for (const auto& [id, sym] : {std::pair<int, int>{T.tc_open_, kSymOpen}, {T.tc_close_, kSymClose}}) {
-      if (id < 0) continue;
+    for (int id : T.controls_) {
       GrammarState one;
       one.threads.push_back(th);
-      step_state(*g_, one, sym);
+      step_state(*g_, one, T.sym_[size_t(id)]);
       if (!one.dead()) set_bit(words, id);
     }
     if (can_end(*g_, th))

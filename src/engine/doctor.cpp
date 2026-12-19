@@ -9,6 +9,7 @@
 #include "metal/gpu.h"
 #include "model/dory.h"
 #include "model/expert_store.h"
+#include "model/nemochonk.h"
 #include "model/nemotron_h.h"
 #include "model/nh_drafter.h"
 #include "model/qwen35.h"
@@ -76,6 +77,7 @@ double bandwidth_gbs(const std::string& chip, int cores) {
 namespace {
 
 bool is_model_dir(const std::string& d) {
+  if (NemoChonk::is_model(d)) return true;
   std::ifstream f(d + "/config.json");
   if (!f) return false;
   try {
@@ -521,7 +523,7 @@ int run_doctor(int argc, char** argv) {
     // Neural Engine split: the Qwen dense FFN's (calibration of this Mac or the chip's default share, as the engine
     // decides); Nemotron-H's Mamba projections and shared expert (nemotron_ane.h: the bytes its plan holds, as
     // conversation_fits counts them); none for Dory
-    const Qwen35::AnePlan ap = dory       ? Qwen35::AnePlan{0, 0, "not used for this architecture", 0}
+    const Qwen35::AnePlan ap = dory || NemoChonk::is_model(dir) ? Qwen35::AnePlan{0, 0, "not used for this architecture", 0}
                                : nemotron ? Qwen35::AnePlan{0, 0, m.ane ? "Mamba projections and shared expert" : "off", m.ane}
                                           : Qwen35::ane_plan(dir, m);
     // Dory: the loops it runs and the KV per token of each mode (the full-attention layers'; the sliding-window
@@ -556,8 +558,9 @@ int run_doctor(int argc, char** argv) {
     // holding every expert never groups, never pays; a short pin allocates the slots (init_store:
     // !store_->complete()) and pays. 0 for every model but a streamed Q2_0 trunk pack.
     size_t group_charge = 0;
-    size_t fixed = m.fixed(slots) + ane_bytes + lp.dflash_bytes;
-    size_t start_need = fixed + m.kv_per_pos * size_t(std::min(ctx, 8192));
+    const StoreFit fit = store_fit(m, ctx);
+    size_t fixed = m.fixed(slots) + ane_bytes + lp.dflash_bytes + fit.reserve;
+    size_t start_need = fixed + m.kv_per_pos * size_t(fit.start_ctx);
     size_t full_need = fixed + m.kv_per_pos * size_t(ctx) * size_t(slots);
     size_t room = budget > fixed ? budget - fixed : 0;
     // The charge these numbers carry comes from THIS load plan (m, at lp.prefill_chunk) - the same plan the
@@ -639,8 +642,8 @@ int run_doctor(int argc, char** argv) {
     o["ane_units"] = units;
     o["ane_units_total"] = total;
     o["ane_bytes"] = ane_bytes;
-    o["starts"] = start_need <= budget;
-    o["fits_full_context"] = full_need <= budget;
+    o["starts"] = !fit.short_pin && start_need <= budget;
+    o["fits_full_context"] = !fit.short_pin && full_need <= budget;
     o["kv_tokens_in_budget"] = tokens;
     o["context_limit"] = model_context_limit(dir);
     o["default_context"] = default_ctx;
@@ -664,7 +667,8 @@ int run_doctor(int argc, char** argv) {
       r.planned = is_a_plan(dir) && !hub::plan_has_model(dir);
       if (!r.planned && dir.rfind(hub::models_dir() + "/", 0) != 0) r.where = hub::tilde(dir.substr(0, dir.find_last_of('/')));
       r.dense = m.dense, r.layers = m.layers, r.formats = m.formats, r.slots = slots;
-      r.starts = start_need <= budget, r.all_fit = full_need <= budget;
+      if (fit.short_pin) r.error = StoreFit::kShortPin;
+      r.starts = !fit.short_pin && start_need <= budget, r.all_fit = !fit.short_pin && full_need <= budget;
       r.full = full_need, r.start = start_need, r.weights = m.weights, r.kv = m.kv_per_pos, r.tokens = tokens;
       r.drafter = lp.dflash_bytes;
       r.decoding = !lp.dflash.empty() ? std::string(drafter)
@@ -692,9 +696,11 @@ int run_doctor(int argc, char** argv) {
     if (m.streamed)
       printf("    routed experts: %.1f GB streamed from the SSD (the weights count the smallest store); expert store: %s\n",
              m.streamed / 1e9, store_line.c_str());
-    if (start_need > budget)
-      printf("    fits: NO: needs %.1f GB with an 8k-token conversation, the budget is %.1f GB\n", start_need / 1e9,
-             budget / 1e9);
+    if (fit.short_pin)
+      printf("    fits: NO: %s\n", StoreFit::kShortPin);
+    else if (start_need > budget)
+      printf("    fits: NO: needs %.1f GB with a %d-token conversation, the budget is %.1f GB\n", start_need / 1e9,
+             fit.start_ctx, budget / 1e9);
     else
       printf("    fits: yes; %d x %d tokens %s (%.1f GB); room for %zu tokens of KV cache in all%s\n", slots, ctx,
              full_need <= budget ? "fit" : "do not all fit at once", full_need / 1e9, tokens,

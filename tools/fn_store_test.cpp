@@ -751,6 +751,9 @@ void case_layout_rejected(const Pack& p) {
   v = p.layers;
   v[1].p[2].file = int(p.files.size());
   expect("layer source in no file", p.planes, v, "a layer's planes do not match the slot layout");
+  v = p.layers;
+  v[0].individual.resize(E * q.n - 1);
+  expect("incomplete individual expert index", p.planes, v, "wrong number of expert planes");
   printf("slot layouts refused: %d cases, each with its message\n", cases);
 }
 
@@ -2442,6 +2445,16 @@ int main(int argc, char** argv) {
         const Pack p9 = make_pack(dir, 5, 64, &nine, names);
         case_nine(p9);
         case_layout_rejected(p9);
+        Pack individual = p9;
+        for (auto& layer : individual.layers) {
+          for (uint32_t e = 0; e < individual.E; ++e)
+            for (uint32_t j = 0; j < nine.n; ++j) {
+              const auto& pl = layer.p[j];
+              layer.individual.push_back({pl.file, pl.off + e * pl.stride, 0, pl.len});
+            }
+          for (auto& pl : layer.p) pl = {};
+        }
+        case_nine(individual, "individual expert tensors");
         for (const std::string& f : p9.files) unlink(f.c_str());
         // a mixed pack: 4-bit group 64, 3-bit group 64, 3-bit group 128 with a 4-bit group 32 down, 3-bit group 32
         // with a 3-bit group 128 down, each layer at its own offsets in slots of the largest layout's size

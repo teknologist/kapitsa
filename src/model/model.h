@@ -84,6 +84,11 @@ struct Checkpoint {
   std::vector<Buffer> conv, rec;
   Buffer pconv;  // Qwen3.8-Flash-Next: the n-gram embedding's conv window
   int rid = -1;  // a model split across Macs: this checkpoint's id on the other Macs
+  // NemoChonk: the normalized BF16 row before the output projection, never a request's masked logits or sample.
+  std::vector<uint16_t> readout;
+  bool reusable(size_t common, int n) const {
+    return pos > 0 && size_t(pos) <= common && (pos < n || (pos == n && !readout.empty()));
+  }
 };
 
 // An attention cache as the SSD prefix cache keeps it (src/engine/prefix_cache.h): [heads][s.cap][row_bytes], of which a
@@ -110,6 +115,7 @@ struct MemPlan {
   // not in `weights`, which holds the smallest store of them instead; the store takes what the budget leaves
   size_t streamed = 0;
   size_t store_all = 0, store_least = 0;  // the store's bytes for every streamed expert / its smallest size (3 layers')
+  bool require_store_minimum = false;  // the load refuses a store smaller than store_least
   size_t mtp = 0;          // MTP head as loaded (bf16 linears become 4-bit), 0 without one (sidecar or shards)
   size_t activations = 0;  // prefill-chunk buffers (scale with the chunk)
   // the NI_PREFILL_GROUP per-chunk slot term (q20::group_slot_bytes; a streamed Qwen4Exp pack only), kept OUT of

@@ -4,8 +4,8 @@
 Needs an existing model and a Mac GPU. Holds BENCH_GPU_LOCK, uses temporary
 KAPITSA_HOME directories and disables the SSD cache and ANE. The reference leg
 finishes a long continuation; the candidate cancels it twice during prefill,
-then retries it. A cold cancellation also crosses a new system checkpoint and
-must not publish that unfinished request's state. Save each run in a new output
+then retries it. NemoChonk keeps completed chunks, not pending rows. Other
+backends discard new checkpoints on cancellation. Save each run in a new output
 folder. This is a cache/output regression, not a throughput benchmark or logit gate.
 
 Usage: test_prefill_cancel.py --cli build/kapitsa --model MODEL --output NEW_DIR
@@ -115,7 +115,7 @@ class Server:
 
     def cancel(self, port, output, name, messages, after=0):
         mark = len(self.path.read_text(errors="replace"))
-        result = request(port, output, name, messages, cancel_after=after)
+        request(port, output, name, messages, cancel_after=after)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             text = self.path.read_text(errors="replace")[mark:]
@@ -124,7 +124,7 @@ class Server:
                 if not 0 < int(match[1]) < int(match[2]):
                     raise RuntimeError("server did not cancel inside the prompt")
                 (output / (name + "-cancel.log")).write_text(text)
-                return result
+                return int(match[1])
             time.sleep(0.1)
         raise RuntimeError(f"{name}: server did not confirm prefill cancellation")
 
@@ -164,17 +164,23 @@ def main():
             for leg, binary in (("control", reference), ("cancel", cli)):
                 server = Server(binary, args.model, args.port, Path(tmp) / leg, args.output / (leg + "-server.log"))
                 try:
+                    nemo = "NemoChonk:" in server.path.read_text(errors="replace")
                     seed = request(args.port, args.output, leg + "-seed", first)
                     prefix = first + [{"role": "assistant", "content": seed["text"]}]
                     time.sleep(1)  # allow the normal idle history prefill
                     short = request(args.port, args.output, leg + "-short", prefix +
                                     [{"role": "user", "content": "Name one possible failure in one sentence."}])
                     checks.append((leg + " has a cached prefix", cached(short) >= 64))
+                    # A disconnect after the first progress event can leave two more chunks in flight.
+                    # NemoChonk resumes there. Leave enough rows for both cancellations and the retry.
+                    end = 100000 if nemo else 65000
                     long_request = prefix + [{"role": "user", "content": "Review these additional files:\n" +
-                                             corpus[10000:65000] + "\nName another function in one sentence."}]
+                                             corpus[10000:end] + "\nName another function in one sentence."}]
                     if leg == "cancel":
-                        server.cancel(args.port, args.output, "cancel-first", long_request)
-                        server.cancel(args.port, args.output, "cancel-second", long_request)
+                        done = server.cancel(args.port, args.output, "cancel-first", long_request)
+                        more = server.cancel(args.port, args.output, "cancel-second", long_request)
+                        if nemo:
+                            checks.append(("second cancellation advances beyond the first", more > done))
                     reply = request(args.port, args.output, leg + "-reply", long_request)
                     results[leg] = {"seed": seed, "short": short, "reply": reply}
                     if leg == "control":
@@ -183,15 +189,30 @@ def main():
                         # The short request may continue live rows beyond the checkpoint that this prompt restores.
                         checks.append(("retry keeps the completed prefix",
                                        cached(reply) >= cached(results["control"]["reply"])))
+                        if nemo:
+                            checks.append(("retry resumes at the last completed chunk", cached(reply) == more))
                         again = request(args.port, args.output, "cancel-repeat", long_request)
                         checks.append(("completed retry can be reused", cached(again) >= cached(reply)))
                         checks.append(("repeat output matches", (again["text"], again["reasoning"]) ==
                                        (reply["text"], reply["reasoning"])))
                         cold = [{"role": "system", "content": "A separate review.\n" + corpus[:12000]},
                                 {"role": "user", "content": corpus[10000:65000] + "\nName a function."}]
-                        server.cancel(args.port, args.output, "cold-cancel", cold, after=6000)
+                        done = server.cancel(args.port, args.output, "cold-cancel", cold, after=6000)
                         cold_reply = request(args.port, args.output, "cold-retry", cold)
-                        checks.append(("cold cancellation discards unfinished checkpoints", cached(cold_reply) == 0))
+                        if nemo:
+                            checks.append(("cold retry uses exactly the completed chunks", cached(cold_reply) == done))
+                            # Grow the last message, then edit its end. The spare checkpoint must move past
+                            # the old end, not keep sending every edit back to the original short prompt.
+                            text = cold[1]["content"] + " filler" * 6000
+                            longer = [cold[0], {"role": "user", "content": text + " Give the number 7."}]
+                            grown = request(args.port, args.output, "grown", longer)
+                            longer[1]["content"] = text + " Give the number 8."
+                            edited = request(args.port, args.output, "grown-edit", longer)
+                            checks.append(("tail edit reuses a checkpoint inside the new text",
+                                           cached(grown) <= cold_reply["usage"]["prompt_tokens"] < cached(edited)
+                                           < edited["usage"]["prompt_tokens"]))
+                        else:
+                            checks.append(("cold cancellation discards unfinished checkpoints", cached(cold_reply) == 0))
                 finally:
                     server.stop()
             checks.append(("seed output matches reference", results["control"]["seed"]["text"] ==
