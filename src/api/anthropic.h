@@ -16,7 +16,7 @@ struct MessagesRequest {
 };
 
 // The request as a chat request. Throws ApiError (400) for a malformed one.
-MessagesRequest messages_request(const ojson& body);
+MessagesRequest messages_request(const ojson& body, CallFormat format = CallFormat::QwenXml);
 // count_tokens: the prompt of a Messages request (max_tokens and stream not needed)
 ChatRequest messages_prompt(const ojson& body, bool* show_thinking = nullptr);
 

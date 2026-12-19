@@ -284,8 +284,7 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
       return nullptr;
     }
     if (new_ref.kind == hub::ModelRef::kLocal) {
-      struct stat st;
-      if (stat((new_opt.model_dir + "/config.json").c_str(), &st) != 0) {
+      if (!has_model_config(new_opt.model_dir)) {
         if (error_out) *error_out = {Error::Code::NotFound, new_ref.dir + " has no config.json"};
         return nullptr;
       }

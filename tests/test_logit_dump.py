@@ -74,11 +74,13 @@ def main():
             ("dory", {"model_type": "dory"}, [], "step"),
             ("dory per-loop", {"model_type": "dory"}, ["--loop-kv", "per-loop"], "step,verify"),
             ("nemotron-h", {"model_type": "nemotron_h"}, [], "step,verify,batch"),
+            ("nemochonk", {"gdp": {}, "hybrid_layer_pattern": "M*", "residual": {}}, [], "step"),
         ]
         for name, cfg, extra, want in cases:
             mdir = os.path.join(tmp, "cfg-" + name.replace(" ", "-"))
             os.makedirs(mdir)
-            with open(os.path.join(mdir, "config.json"), "w") as f:
+            config = "params.json" if name == "nemochonk" else "config.json"
+            with open(os.path.join(mdir, config), "w") as f:
                 json.dump(cfg, f)
             out = os.path.join(tmp, "lp-" + name.replace(" ", "-"))
             r = subprocess.run([LOGIT_DUMP, mdir, out, "--list-paths", *extra], capture_output=True, text=True,

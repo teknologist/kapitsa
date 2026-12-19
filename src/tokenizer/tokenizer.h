@@ -14,6 +14,7 @@ namespace ni {
 class Tokenizer {
  public:
   void load(const std::string& tokenizer_json);
+  void load_tekken(const std::string& path);
   // Added tokens (e.g. <|im_start|>) in `text` are always recognized, as HF tokenizers do.
   // With `split_index`: when an added token starts exactly at byte `split_at`, *split_index is set
   // to the number of ids before it, which equals encode(text.substr(0, split_at)).size() with those
@@ -33,6 +34,7 @@ class Tokenizer {
   static const char* const kFlintSplit[3];
 
  private:
+  void index_added();
   void bpe(const std::string& word, std::vector<int>& out) const;
   void encode_plain(const std::string& text, std::vector<int>& out) const;
 
@@ -40,11 +42,16 @@ class Tokenizer {
   std::vector<std::string> id_to_bytes_;              // id -> raw bytes
   std::unordered_map<uint64_t, std::pair<int, int>> merges_; // (a,b) -> (rank, merged id)
   std::vector<std::pair<std::string, int>> added_;    // content -> id, longest first
+  struct AddedNode {
+    std::unordered_map<uint8_t, size_t> next;
+    int id = -1;
+  };
+  std::vector<AddedNode> added_trie_;
   bool added_first_[256] = {};
   std::vector<bool> special_;
   std::vector<bool> added_id_;
   int byte_id_[256];
-  enum class Split { Qwen, Tekken, Flint, O200k };  // the pre-tokenizer split, from tokenizer.json's pre_tokenizer
+  enum class Split { Qwen, Tekken, TekkenV15, Flint, O200k };  // the pre-tokenizer split, from tokenizer.json's pre_tokenizer
   Split split_ = Split::Qwen;
   bool nfc_ = true;             // NFC-normalize the text first (Qwen; Tekken and Flint have no normalizer)
   bool ignore_merges_ = false;  // a word found whole in the vocabulary is one token (HF BPE ignore_merges)

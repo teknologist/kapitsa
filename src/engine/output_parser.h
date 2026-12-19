@@ -6,6 +6,7 @@
 // returned as a call when it is the whole reply (see Lead).
 #pragma once
 #include "engine/chat.h"
+#include "engine/grammar.h"
 #include "engine/tool_args.h"
 #include "tokenizer/tokenizer.h"
 
@@ -16,22 +17,13 @@
 
 namespace ni {
 
-inline std::string random_id(const char* prefix) {
-  static std::mt19937_64 rng(std::random_device{}());
+inline std::string random_id(const char* prefix, int length = 24) {
+  thread_local std::mt19937_64 rng(std::random_device{}());
   static const char* al = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
   std::string s = prefix;
-  for (int i = 0; i < 24; ++i) s += al[rng() % 62];
+  for (int i = 0; i < length; ++i) s += al[rng() % 62];
   return s;
 }
-
-// The markup of a call between its <tool_call> and </tool_call>
-enum class CallFormat {
-  QwenXml,   // <function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function> (Qwen3.5+'s templates)
-  Glm,       // NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>... (GLM-4.5's and 4.7's, Flint's)
-  Hy4,       // Glm's markup with Hy4-flash's ":opensource" tags (<arg_key:opensource>...), every call of the turn inside
-             // <tool_calls:opensource>...</tool_calls:opensource>, whose two tokens the parser drops
-  Inkling2,  // <|message_model|>[name]<|content_thinking|>/<|content_text|>/<|content_invoke_tool_json|>...<|end_message|>
-};
 
 class OutputParser {
  public:
@@ -51,8 +43,8 @@ class OutputParser {
                const TextTags& text_tags = {}, CallFormat call_format = CallFormat::QwenXml)
       : dec_(t), hdec_(t), tt_(text_tags), think_open_(think_open), think_close_(think_close), tc_open_(tc_open),
         tc_close_(tc_close), in_think_(start_in_think), parse_tools_(parse_tools),
-        think_tools_(think_tools && parse_tools && !text_tags.any()), think_ws_(think_ws), fmt_(call_format),
-        tools_(tools) {
+        think_tools_(think_tools && parse_tools && !text_tags.any()),
+        think_ws_(think_ws || call_format == CallFormat::NemoChonk), fmt_(call_format), tools_(tools) {
     if (fmt_ == CallFormat::Inkling2) {
       ink2_model_ = t.find("<|message_model|>");
       ink2_text_ = t.find("<|content_text|>");
@@ -125,6 +117,11 @@ class OutputParser {
       held_.clear();
       return d;
     }
+    if (in_tool_ && fmt_ == CallFormat::NemoChonk) {
+      tool_buf_ += s;
+      finish_nemochonk(d, ended);
+      return d;
+    }
     if (in_tool_) {
       // unterminated tool call: surface as text
       emit(d, (tt_.tc_open.empty() ? "<tool_call" + sfx_ + ">" : tt_.tc_open) + tool_buf_ + s);
@@ -146,6 +143,15 @@ class OutputParser {
       return;
     }
     if ((lead_ == Lead::kHolding || lead_ == Lead::kClosed) && lead_token(d, id)) return;
+    if (in_tool_ && fmt_ == CallFormat::NemoChonk && (id == tc_open_ || id == think_open_ || id == think_close_)) {
+      tool_buf_ += dec_.flush();
+      const size_t start = tool_buf_.find('{');
+      if (start != std::string::npos && tool_args::value_end(tool_buf_, start) == std::string::npos) {
+        tool_buf_ += dec_.push(id);
+        return;
+      }
+      finish_nemochonk(d, true);
+    }
     if (id == think_open_) {
       flush_text(d);
       in_think_ = true;
@@ -156,7 +162,7 @@ class OutputParser {
       if (think_ws_ && in_think_) d.reasoning += held_;
       held_.clear();  // drop whitespace before </think> (think_ws: kept above)
       in_think_ = false;
-      skip_leading_ws_ = true;
+      skip_leading_ws_ = fmt_ != CallFormat::NemoChonk;
       return;
     }
     if (parse_tools_ && !in_think_ && !in_tool_ && (id == wrap_open_ || id == wrap_close_)) {  // Hy4's list of calls
@@ -165,9 +171,10 @@ class OutputParser {
       if (id == wrap_close_) skip_leading_ws_ = true;
       return;
     }
-    if (parse_tools_ && id == tc_open_ && !in_think_) {
+    if (parse_tools_ && id == tc_open_ && (!in_think_ || fmt_ == CallFormat::NemoChonk)) {
       lead_ = Lead::kOff;  // the model writes its openers
       flush_text(d);
+      in_think_ = false;
       held_.clear();
       in_tool_ = true;
       tool_buf_.clear();
@@ -624,6 +631,39 @@ class OutputParser {
     if (in_tool_) tool_buf_ += s;
     else if (ink2_hdr_) ink2_hdr_buf_ += s;
     else (in_think_ ? d.reasoning : d.content) += s;
+  }
+
+  void finish_nemochonk(ChatDelta& d, bool ended) {
+    in_tool_ = false;
+    const size_t start = tool_buf_.find('{');
+    const size_t end = ended ? tool_args::value_end(tool_buf_, start) : std::string::npos;
+    if (end == std::string::npos) return emit(d, "[TOOL_CALLS]" + tool_buf_);
+    ToolCall tc;
+    tc.arguments = tool_buf_.substr(start, end - start);
+    std::string header = trim_ws(tool_buf_.substr(0, start));
+    if (header.ends_with("[ARGS]")) header = trim_ws(header.substr(0, header.size() - 6));
+    const size_t tag = header.find("[CALL_ID]");
+    if (tag == std::string::npos) {
+      tc.name = header;
+      tc.id = random_id("", 9);
+    } else {
+      const std::string rest = trim_ws(header.substr(tag + 9));
+      if (tag == 0) {
+        const auto sep = rest.find_first_of(" \t\r\n");
+        if (sep != 9 || rest.find_first_of("_-") < sep) return emit(d, "[TOOL_CALLS]" + tool_buf_);
+        tc.id = rest.substr(0, sep);
+        tc.name = trim_ws(rest.substr(sep));
+      } else {
+        tc.name = trim_ws(header.substr(0, tag));
+        tc.id = rest;
+      }
+    }
+    static const std::string id_chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-";
+    if (!mistral_tool_name(tc.name) || tc.id.empty() || tc.id.find_first_not_of(id_chars) != std::string::npos ||
+        !ojson::parse(tc.arguments, nullptr, false).is_object())
+      return emit(d, "[TOOL_CALLS]" + tool_buf_);
+    d.tool_calls.push_back(std::move(tc));
+    emit(d, tool_buf_.substr(end));
   }
 
   bool parse_ink2(const std::string& body, ToolCall& tc) const {

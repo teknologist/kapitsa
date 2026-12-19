@@ -41,8 +41,9 @@ struct Source {
   std::string bytes;  // or the encoded bytes themselves (Anthropic-style {"source": {"type": "base64", ...}})
 };
 // The image parts of `messages` in the order a chat template renders them (messages in order, parts in order).
+// A native renderer can take bare strings as text. Templates that test `'image' in item` need substring checks.
 // Throws Error for video parts and for image parts without a usable source.
-std::vector<Source> image_sources(const nlohmann::ordered_json& messages);
+std::vector<Source> image_sources(const nlohmann::ordered_json& messages, bool string_parts_are_text = false);
 // `messages` with every image part's data replaced by a short stand-in: the template renders the same text without
 // copying megabytes of base64 around.
 nlohmann::ordered_json without_image_data(const nlohmann::ordered_json& messages);

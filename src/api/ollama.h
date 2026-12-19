@@ -29,7 +29,8 @@ class OllamaGenerateStream : public StreamWriter {
   std::string model_;
 };
 
-ChatRequest ollama_chat_request(const ojson& body, const ChatRequest& defaults);
+ChatRequest ollama_chat_request(const ojson& body, const ChatRequest& defaults,
+                                CallFormat format = CallFormat::QwenXml);
 ChatRequest ollama_generate_request(const ojson& body, const ChatRequest& defaults);
 std::string ollama_now();
 void ollama_eval_stats(ojson& j, const ChatResult& res);

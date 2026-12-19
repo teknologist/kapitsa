@@ -357,6 +357,8 @@ struct SlotPlanes {
 struct LayerSrc {
   PlaneSrc p[kMaxPlanes];
   SlotPlanes planes;
+  // Unstacked safetensors can cross shard boundaries and follow lexical rather than numeric order.
+  std::vector<PlaneSrc> individual;  // [expert, plane], absolute offsets in place of p's strided planes
 };
 
 class ExpertCache {

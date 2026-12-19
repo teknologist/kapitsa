@@ -62,6 +62,7 @@ int main() {
     CHECK(ni::default_profile(device, {}) == ni::Profile::kPrecise);
     CHECK(ni::default_on(ni::Knob::kInk2Q8Fast, device, inkling));
     CHECK(ni::default_on(ni::Knob::kInk2TensorPf, device, inkling) == (facts.apple_family >= 10));
+    CHECK(ni::default_on(ni::Knob::kNemoChonkTensorPf, device, {}) == (facts.apple_family >= 10));
     CHECK(ni::format_profile(device, false).find("ink2_profile_fast") != std::string::npos);
     CHECK(ni::format_profile(device, true).find("\"model\":\"inkling2\"") != std::string::npos);
   }
@@ -102,7 +103,7 @@ int main() {
   CHECK(ni::default_matches(*wave, faked));
   CHECK(ni::default_matches(*hist, faked));
 
-  CHECK(ni::default_count() == 23);
+  CHECK(ni::default_count() == 24);
   const ni::DefaultRow* i2q8 = row("ink2_q8_fast");
   CHECK(i2q8 && i2q8->scope == ni::DefaultScope::kAll && i2q8->live && !i2q8->exclusive && i2q8->win_pct == 20 &&
         i2q8->win_pct_hi == 29);

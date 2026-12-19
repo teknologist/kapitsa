@@ -126,9 +126,14 @@ ExpertCache::ExpertCache(const std::vector<std::string>& files, const std::vecto
           fatal("expert store: a layer's plane %u is outside the slot", j);
       if (s.planes.n && planes_overlap(q, pa, pb))
         fatal("expert store: a layer's planes %u and %u overlap in the slot", pa, pb);
-      for (uint32_t j = 0; j < lay_.n; ++j)
-        if (s.p[j].len != q.len[j] || s.p[j].file < 0 || s.p[j].file >= int(files.size()))
+      if (!s.individual.empty() && s.individual.size() != size_t(E_) * q.n)
+        fatal("expert store: wrong number of expert planes");
+      const size_t count = s.individual.empty() ? q.n : s.individual.size();
+      for (size_t j = 0; j < count; ++j) {
+        const PlaneSrc& p = s.individual.empty() ? s.p[j] : s.individual[j];
+        if (p.len != q.len[j % q.n] || p.file < 0 || p.file >= int(files.size()))
           fatal("expert store: a layer's planes do not match the slot layout");
+      }
     }
     const size_t keys = size_t(L_) * E_;
     if (nslots_ > keys) nslots_ = uint32_t(keys);
@@ -149,12 +154,15 @@ ExpertCache::ExpertCache(const std::vector<std::string>& files, const std::vecto
       fcntl(fd, F_NOCACHE, 1);  // one pass from the SSD: no second copy in the page cache
       fds_.push_back(std::move(opened));
     }
-    for (uint32_t l = 0; l < L_; ++l)
-      for (uint32_t j = 0; j < lay_.n; ++j) {
-        const PlaneSrc& p = src_[l].p[j];
-        if (!valid_extent(p, E_, sizes[p.file]))
-          fatal("expert store: invalid extent at layer %u plane %u in %s", l, j, files[p.file].c_str());
+    for (uint32_t l = 0; l < L_; ++l) {
+      const auto& s = src_[l];
+      const size_t count = s.individual.empty() ? lay_.n : s.individual.size();
+      for (size_t j = 0; j < count; ++j) {
+        const PlaneSrc& p = s.individual.empty() ? s.p[j] : s.individual[j];
+        if (!valid_extent(p, s.individual.empty() ? E_ : 1, sizes[p.file]))
+          fatal("expert store: invalid extent at layer %u plane %zu in %s", l, j, files[p.file].c_str());
       }
+    }
     std::memset(mem_.table, 0, keys * 4);
     slot_of_.assign(keys, -1);
     key_of_slot_.assign(nslots_, -1);
@@ -573,8 +581,9 @@ void ExpertCache::load(int k, bool urgent) {
   {
     std::lock_guard<std::mutex> lk(io_mu_);
     for (uint32_t j = 0; j < lay_.n; ++j) {
-      const PlaneSrc& p = s.p[j];
-      (urgent ? urgent_ : normal_).push_back(Job{fds_[size_t(p.file)].get(), p.off + uint64_t(e) * p.stride, p.len, base + lay.at[j], k});
+      const PlaneSrc& p = s.individual.empty() ? s.p[j] : s.individual[size_t(e) * lay.n + j];
+      const uint64_t off = s.individual.empty() ? p.off + uint64_t(e) * p.stride : p.off;
+      (urgent ? urgent_ : normal_).push_back(Job{fds_[size_t(p.file)].get(), off, p.len, base + lay.at[j], k});
     }
   }
   io_cv_.notify_all();

@@ -412,7 +412,7 @@ int Engine::reuse_start(const Slot& slot, size_t common, int n) {
   if (common == slot.tokens.size() && int(common) < n) return int(common);
   int best = 0;
   for (const TurnCheckpoint& c : slot.ckpts)
-    if (c.pos > 0 && c.pos <= int(common) && c.pos < n) best = std::max(best, c.pos);
+    if (c.reusable(common, n)) best = std::max(best, c.pos);
   return best;
 }
 

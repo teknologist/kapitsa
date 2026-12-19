@@ -321,7 +321,7 @@ ChatRequest messages_prompt(const ojson& body, bool* show_thinking) {
   return r;
 }
 
-MessagesRequest messages_request(const ojson& body) {
+MessagesRequest messages_request(const ojson& body, CallFormat format) {
   MessagesRequest q;
   q.chat = messages_prompt(body, &q.show_thinking);
   ChatRequest& r = q.chat;
@@ -330,6 +330,7 @@ MessagesRequest messages_request(const ojson& body) {
   // schema whose objects take no keys they do not declare (Anthropic's rule) unless they say otherwise
   {
     OutputSpec spec;
+    spec.call_format = format;
     if (body.contains("tool_choice") && !body["tool_choice"].is_null()) {
       const ojson& tc = body["tool_choice"];
       if (!tc.is_object()) bad("tool_choice must be an object");

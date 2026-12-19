@@ -70,9 +70,11 @@ static void parse_options(const ojson& opts, ChatRequest& r) {
   }
 }
 
-static std::shared_ptr<const Grammar> parse_ollama_format(const ojson& body, const ojson& tools) {
+static std::shared_ptr<const Grammar> parse_ollama_format(const ojson& body, const ojson& tools,
+                                                          CallFormat format = CallFormat::QwenXml) {
   if (!body.contains("format") || body["format"].is_null()) return nullptr;
   OutputSpec spec;
+  spec.call_format = format;
   const ojson& fmt = body["format"];
   if (fmt.is_string() && fmt.get<std::string>() == "json") {
     spec.format = OutputSpec::Format::kJsonObject;
@@ -168,14 +170,14 @@ static ojson normalize_ollama_messages(const ojson& messages) {
   return out;
 }
 
-ChatRequest ollama_chat_request(const ojson& body, const ChatRequest& defaults) {
+ChatRequest ollama_chat_request(const ojson& body, const ChatRequest& defaults, CallFormat format) {
   ChatRequest r = defaults;
   if (body.contains("messages") && body["messages"].is_array())
     r.messages = normalize_ollama_messages(body["messages"]);
   if (body.contains("tools") && body["tools"].is_array()) r.tools = body["tools"];
   if (body.contains("options") && body["options"].is_object()) parse_options(body["options"], r);
   parse_think(body, r.template_kwargs);
-  r.grammar = parse_ollama_format(body, r.tools);
+  r.grammar = parse_ollama_format(body, r.tools, format);
   return r;
 }
 

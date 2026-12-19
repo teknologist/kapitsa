@@ -8,12 +8,16 @@ namespace ni::api {
 
 namespace {
 
-ojson normalize_chat_messages(const ojson& in) {
+ojson normalize_chat_messages(const ojson& in, CallFormat format) {
   ojson out = ojson::array();
   for (auto m : in) {
     if (!m.is_object())
       throw ApiError(400, "invalid_request_error", "messages: each message must be an object", "", "messages");
     if (m.contains("role") && m["role"].is_string() && m["role"] == "developer") m["role"] = "system";
+    if (format == CallFormat::NemoChonk && m.contains("role") && m["role"] == "assistant" &&
+        m.contains("reasoning") && m["reasoning"].is_string() &&
+        (!m.contains("reasoning_content") || !m["reasoning_content"].is_string() || m["reasoning_content"] == ""))
+      m["reasoning_content"] = m["reasoning"].get<std::string>();
     if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
       for (auto& tc : m["tool_calls"]) {
         if (tc.is_object() && tc.contains("function") && tc["function"].is_object() &&
@@ -112,7 +116,7 @@ void chat_tools(const ojson& body, ChatRequest& r) {
     r.tools = r.deferred_tools = ojson::array();
 }
 
-std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tools) {
+std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tools, CallFormat format) {
   auto bad = [](const std::string& m, const std::string& param) {
     throw ApiError(400, "invalid_request_error", m, "", param);
   };
@@ -120,6 +124,7 @@ std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tool
     return j.is_object() && j.contains(k) && j[k].is_string() ? j[k].get<std::string>() : std::string();
   };
   OutputSpec spec;
+  spec.call_format = format;
   if (body.contains("response_format") && !body["response_format"].is_null()) {
     const ojson& rf = body["response_format"];
     if (!rf.is_object()) bad("response_format must be an object", "response_format");
@@ -161,12 +166,12 @@ std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tool
   return request_grammar(spec, tools);
 }
 
-ChatRequest chat_request(const ojson& b, const ChatRequest& defaults) {
+ChatRequest chat_request(const ojson& b, const ChatRequest& defaults, CallFormat format) {
   if (!b.is_object()) throw ApiError(400, "invalid_request_error", "the request body must be a JSON object");
   if (!b.contains("messages") || !b["messages"].is_array())
     throw ApiError(400, "invalid_request_error", "messages: Field required (an array of messages)", "", "messages");
   ChatRequest r = defaults;
-  r.messages = normalize_chat_messages(b["messages"]);
+  r.messages = normalize_chat_messages(b["messages"], format);
   chat_tools(b, r);  // (the ones marked "defer_loading" in deferred_tools)
   r.max_tokens = chat_max_tokens(b);
   if (b.contains("temperature") && b["temperature"].is_number()) r.temperature = b["temperature"];
@@ -205,14 +210,30 @@ ChatRequest chat_request(const ojson& b, const ChatRequest& defaults) {
     // none/minimal: thinking off; low/medium: the template's level; high/xhigh/max: its default (Qwen3.8's highest;
     // it raises on "high")
     const std::string e = b["reasoning_effort"];
-    if (e == "none" || e == "minimal" || !r.template_kwargs.contains("reasoning_effort")) apply_effort(e, r.template_kwargs);
-    r.effort = e;  // looped models: the loop count (Engine::request_loops)
+    if (e == "none" || e == "minimal" || (format != CallFormat::NemoChonk && !r.template_kwargs.contains("reasoning_effort")))
+      apply_effort(e, r.template_kwargs);
+    r.effort = e;  // Mistral reads the effort directly; looped models use it for the loop count.
   }
   r.loops = request_loops_field(b);
   request_think_field(b, r);
   // structured output: response_format, tool_choice required or named, strict tools
-  r.grammar = chat_grammar(b, r.call_tools());
+  r.grammar = chat_grammar(b, r.call_tools(), format);
   return r;
+}
+
+ChatReasoning::ChatReasoning(const ojson& body, CallFormat format) : mistral_(format == CallFormat::NemoChonk) {
+  const auto it = body.find("include_reasoning");
+  if (it == body.end() || it->is_null()) return;
+  if (!it->is_boolean())
+    throw ApiError(400, "invalid_request_error", "include_reasoning must be a boolean", "", "include_reasoning");
+  include_ = it->get<bool>();
+}
+
+bool ChatReasoning::add(ojson& message, const std::string& text) const {
+  if (!include_ || text.empty()) return false;
+  message["reasoning_content"] = text;
+  if (mistral_) message["reasoning"] = text;
+  return true;
 }
 
 std::string ChatCompletionsStream::chunk(const ojson& delta, const ojson& finish, const ojson* usage,
@@ -233,7 +254,8 @@ std::string ChatCompletionsStream::begin(const ChatResult&) {
 
 std::string ChatCompletionsStream::delta(const ChatDelta& d) {
   std::string s;
-  if (!d.reasoning.empty()) s += chunk(ojson{{"reasoning_content", d.reasoning}}, nullptr);
+  ojson delta;
+  if (reasoning_.add(delta, d.reasoning)) s += chunk(delta, nullptr);
   if (!d.content.empty()) s += chunk(ojson{{"content", d.content}}, nullptr);
   if (!d.tool_calls.empty()) {
     s += chunk(ojson{{"tool_calls", chat_tool_calls(d.tool_calls, tools_, true)}}, nullptr);

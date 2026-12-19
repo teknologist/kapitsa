@@ -31,8 +31,7 @@ std::string model_key(const hub::ModelRef& ref) {
 }
 
 bool runs_whole_here(const hub::ModelRef& ref, const EngineOptions& opt, size_t budget) {
-  struct stat st {};
-  if (ref.kind == hub::ModelRef::kLocal && stat((ref.dir + "/config.json").c_str(), &st) != 0) return true;
+  if (ref.kind == hub::ModelRef::kLocal && !has_model_config(ref.dir)) return true;
   try {
     const std::string dir = hub::plan_dir(ref);
     if (dir.empty()) return false;

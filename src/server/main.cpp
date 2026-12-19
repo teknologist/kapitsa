@@ -1424,8 +1424,7 @@ int ni::server::run_service(Options o) {
     }
   }
   if (ref.kind == hub::ModelRef::kLocal) {
-    struct stat st;
-    if (stat((opt.model_dir + "/config.json").c_str(), &st) != 0)
+    if (!has_model_config(opt.model_dir))
       return fail(ref.dir + " has no config.json. --model takes a model folder (config.json, *.safetensors, "
                   "tokenizer.json), a model name (kapitsa --help) or a Hugging Face repo.", 2);
   }
@@ -1684,8 +1683,11 @@ int ni::server::run_service(Options o) {
       return;
     }
     ChatRequest r;
+    api::ChatReasoning reasoning;
     try {
-      r = api::chat_request(body, guard->engine().request_defaults());
+      const auto format = guard->engine().call_format();
+      reasoning = api::ChatReasoning(body, format);
+      r = api::chat_request(body, guard->engine().request_defaults(), format);
     } catch (const api::ApiError& e) {
       res.status = e.status;
       res.set_content(api::dump(api::chat_error(e.what(), e.type, e.code, e.param)), "application/json");
@@ -1720,7 +1722,7 @@ int ni::server::run_service(Options o) {
         return;
       }
       json msg{{"role", "assistant"}, {"content", out.content}};
-      if (!out.reasoning.empty()) msg["reasoning_content"] = out.reasoning;
+      reasoning.add(msg, out.reasoning);
       if (!out.tool_calls.empty()) msg["tool_calls"] = api::chat_tool_calls(out.tool_calls, 0, false);
       json j{{"id", id},
              {"object", "chat.completion"},
@@ -1732,7 +1734,7 @@ int ni::server::run_service(Options o) {
       return;
     }
     // the stream (src/api/chat_completions.cpp) starts as soon as the prompt is known to fit, before the slot
-    ::stream_reply(guard, r, std::make_shared<api::ChatCompletionsStream>(id, model, created), res, api::chat_failure,
+    ::stream_reply(guard, r, std::make_shared<api::ChatCompletionsStream>(id, model, created, reasoning), res, api::chat_failure,
                  [&, r](const ChatResult& out) { prefill_after(r, out); }, meter, true, telemetry, progress);
   });
 
@@ -1766,7 +1768,7 @@ int ni::server::run_service(Options o) {
     }
     api::MessagesRequest q;
     try {
-      q = api::messages_request(body);
+      q = api::messages_request(body, guard->engine().call_format());
       splash_sampling_defaults(body, guard->engine(), q.chat);
     } catch (const api::ApiError& e) {
       res.status = e.status;
@@ -1862,7 +1864,7 @@ int ni::server::run_service(Options o) {
     }
     auto q = std::make_shared<api::ResponsesRequest>();
     try {
-      *q = api::responses_request(body, responses);
+      *q = api::responses_request(body, responses, guard->engine().call_format());
       splash_sampling_defaults(body, guard->engine(), q->chat);
     } catch (const api::ApiError& e) {
       res.status = e.status;
@@ -2061,7 +2063,7 @@ int ni::server::run_service(Options o) {
     }
     ChatRequest r;
     try {
-      r = api::ollama_chat_request(body, guard->engine().request_defaults());
+      r = api::ollama_chat_request(body, guard->engine().request_defaults(), guard->engine().call_format());
     } catch (const api::ApiError& e) {
       res.status = e.status;
       res.set_content(ollama_err(e.what()), "application/json");
